@@ -68,6 +68,7 @@ interface PostElement {
   tag?: string
   text?: string
   href?: string
+  user_id?: string
   user_name?: string
   image_key?: string
   file_key?: string
@@ -75,7 +76,7 @@ interface PostElement {
   code?: string
 }
 
-function extractPostContent(paragraphs: unknown): {
+function extractPostContent(paragraphs: unknown, mentionNames?: ReadonlyMap<string, string>): {
   text: string
   attachments: FeishuInboundAttachment[]
 } {
@@ -93,12 +94,15 @@ function extractPostContent(paragraphs: unknown): {
         parts.push(el.text)
       } else if (el.tag === 'a' && typeof el.text === 'string') {
         parts.push(el.href ? `${el.text} (${el.href})` : el.text)
-      } else if (el.tag === 'at' && typeof el.user_name === 'string') {
-        parts.push(`@${el.user_name}`)
+      } else if (el.tag === 'at') {
+        const name = mentionNames?.get(el.user_id ?? '') ?? el.user_name
+        if (typeof name === 'string' && name) parts.push(`@${name}`)
+        else if (typeof el.text === 'string') parts.push(el.text)
       } else if (el.tag === 'code_block' && typeof el.text === 'string') {
         parts.push(`\n\`\`\`\n${el.text}\n\`\`\`\n`)
-      } else if (el.tag === 'img' && typeof el.image_key === 'string' && el.image_key) {
-        attachments.push({ kind: 'image', fileKey: el.image_key })
+      } else if (el.tag === 'img') {
+        // Keep the position even when Feishu omits the key for an unavailable image.
+        attachments.push({ kind: 'image', fileKey: typeof el.image_key === 'string' ? el.image_key.trim() : '' })
       } else if (el.tag === 'media' && typeof el.file_key === 'string' && el.file_key) {
         attachments.push({
           kind: 'file',
@@ -113,6 +117,50 @@ function extractPostContent(paragraphs: unknown): {
     if (line.length > 0) lines.push(line)
   }
   return { text: lines.join('\n'), attachments }
+}
+
+export function readTextOrPost(
+  messageType: 'text' | 'post',
+  parsed: Record<string, unknown>,
+  mentions?: ReadonlyArray<{ key: string; name?: string; id?: string }>
+): {
+  text: string
+  attachments: FeishuInboundAttachment[]
+} {
+  const mentionNames = new Map<string, string>()
+  for (const mention of mentions ?? []) {
+    if (!mention.name?.trim()) continue
+    if (mention.key) mentionNames.set(mention.key, mention.name)
+    if (mention.id) mentionNames.set(mention.id, mention.name)
+  }
+
+  if (messageType === 'text') {
+    const text = typeof parsed.text === 'string' ? parsed.text : ''
+    return {
+      text: mentionNames.size ? text.replace(/@_user_\d+/g, key => {
+        const name = mentionNames.get(key)
+        return name ? `@${name}` : key
+      }) : text,
+      attachments: []
+    }
+  }
+
+  const candidate = Array.isArray(parsed.content)
+    ? parsed
+    : ((parsed.zh_cn as Record<string, unknown> | undefined) ??
+      (parsed.en_us as Record<string, unknown> | undefined) ??
+      (Object.values(parsed).find(
+        (v) =>
+          v && typeof v === 'object' && Array.isArray((v as Record<string, unknown>).content)
+      ) as Record<string, unknown> | undefined))
+
+  if (!candidate) return { text: '', attachments: [] }
+  const title = typeof candidate.title === 'string' ? candidate.title.trim() : ''
+  const { text: body, attachments } = extractPostContent(candidate.content, mentionNames)
+  return {
+    text: title ? `${title}\n${body}`.trim() : body,
+    attachments
+  }
 }
 
 export function parseContentPayload(
@@ -137,12 +185,8 @@ export function parseContentPayload(
     return { text: contentJson.trim(), attachments: [], isMergeForward: false }
   }
 
-  if (messageType === 'text') {
-    return {
-      text: typeof parsed.text === 'string' ? parsed.text : '',
-      attachments: [],
-      isMergeForward: false
-    }
+  if (messageType === 'text' || messageType === 'post') {
+    return { ...readTextOrPost(messageType, parsed), isMergeForward: false }
   }
 
   if (messageType === 'image') {
@@ -179,26 +223,6 @@ export function parseContentPayload(
       attachments: fileKey
         ? [{ kind: 'file', fileKey, ...(fileName ? { fileName } : {}) }]
         : [],
-      isMergeForward: false
-    }
-  }
-
-  if (messageType === 'post') {
-    const candidate = Array.isArray(parsed.content)
-      ? parsed
-      : ((parsed.zh_cn as Record<string, unknown> | undefined) ??
-        (parsed.en_us as Record<string, unknown> | undefined) ??
-        (Object.values(parsed).find(
-          (v) =>
-            v && typeof v === 'object' && Array.isArray((v as Record<string, unknown>).content)
-        ) as Record<string, unknown> | undefined))
-
-    if (!candidate) return { text: '', attachments: [], isMergeForward: false }
-    const title = typeof candidate.title === 'string' ? candidate.title.trim() : ''
-    const { text: body, attachments } = extractPostContent(candidate.content)
-    return {
-      text: title ? `${title}\n${body}`.trim() : body,
-      attachments,
       isMergeForward: false
     }
   }

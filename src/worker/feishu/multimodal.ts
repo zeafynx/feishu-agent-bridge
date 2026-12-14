@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type * as Lark from '@larksuiteoapi/node-sdk'
@@ -69,6 +69,48 @@ async function pruneOldMedia(dir: string, now: number): Promise<void> {
     if (st && now - st.mtimeMs > MEDIA_TTL_MS) {
       await rm(full, { force: true }).catch(() => undefined)
     }
+  }
+}
+
+async function downloadMessageImage(client: Lark.Client, dir: string, messageId: string, fileKey: string) {
+  if (!fileKey) throw new Error('Missing image key')
+  const id = randomUUID()
+  const tmpPath = path.join(dir, `img_${id}.tmp`)
+  try {
+    const resource = await client.im.v1.messageResource.get({
+      path: { message_id: messageId, file_key: fileKey },
+      params: { type: 'image' }
+    })
+    await resource.writeFile(tmpPath)
+    const header = Buffer.alloc(12)
+    const handle = await open(tmpPath, 'r')
+    const { bytesRead } = await handle.read(header).finally(() => handle.close())
+    if (!bytesRead) throw new Error('Empty image resource')
+    const filePath = path.join(dir, `screenshot_${id}${detectImageExt(header.subarray(0, bytesRead))}`)
+    await rename(tmpPath, filePath)
+    return filePath
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+/** History and the direct quote can reference the same resource in one turn. */
+export function createContextImageReader(client: Lark.Client, botId: string, logs: LogStore) {
+  const files = new Map<string, string>()
+  return async (messageId: string, fileKey: string): Promise<string> => {
+    const key = JSON.stringify([messageId, fileKey])
+    const cached = files.get(key)
+    if (cached) return cached
+    let result: string
+    try {
+      result = await downloadMessageImage(client, await ensureMediaDir(botId), messageId, fileKey)
+    } catch (err) {
+      logs.warn('feishu', `Failed to download context image (${messageId}): ${String(err)}`, botId)
+      result = '读取失败'
+    }
+    files.set(key, result)
+    return result
   }
 }
 
@@ -277,17 +319,7 @@ export async function enrichIncomingMessage(params: {
 
       if (att.kind === 'image') {
         try {
-          const tmpPath = path.join(dir, `img_${shortId}.tmp`)
-          const resource = await client.im.v1.messageResource.get({
-            path: { message_id: msg.messageId, file_key: att.fileKey },
-            params: { type: 'image' }
-          })
-          await resource.writeFile(tmpPath)
-          const head = await readFile(tmpPath)
-          const ext = detectImageExt(head)
-          const finalPath = path.join(dir, `screenshot_${shortId}${ext}`)
-          await rename(tmpPath, finalPath)
-          downloadedImages.push(finalPath)
+          downloadedImages.push(await downloadMessageImage(client, dir, msg.messageId, att.fileKey))
         } catch (err) {
           logs.warn('feishu', `Failed to download image (${att.fileKey}): ${String(err)}`, botId)
           warnings.push('图片下载失败（请检查飞书后台是否开启 `im:resource` 获取消息资源权限）。')
