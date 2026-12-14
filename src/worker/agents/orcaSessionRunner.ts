@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { deliverChatMail } from './orcaChatRelay'
+import { reopenMissingChatTab } from './orcaChatTab'
 import type { OrcaEnvironmentOption, SafetyMode, WorkspaceOption } from '../../shared/types'
 import { findBinary, spawnCli } from './cliRunner'
 import type { AgentProcessStep, AgentRunResult, AgentStreamUpdate } from './types'
@@ -567,20 +568,31 @@ async function inspectSession(
   orcaBin: string,
   orcaSessionId: string,
   signal: AbortSignal,
-  environment = 'local',
+  environment: string,
+  phase: 'before-send' | 'poll',
   limit = 50
-): Promise<{ show: OrcaShowResult | null; read: OrcaReadResult | null }> {
+): Promise<{ show: OrcaShowResult | null; read: OrcaReadResult | null; missing: boolean }> {
   const envName = environment.trim() || 'local'
   const fullId = orcaSessionId.startsWith('orca_session_id:')
     ? orcaSessionId
     : `orca_session_id:${orcaSessionId}`
 
+  const showRequest = runOrcaJson<OrcaShowResult>(
+    orcaBin,
+    ['agent', 'show', fullId, '--environment', envName],
+    signal
+  )
+  // Before delivery, show alone decides whether the binding still exists.
+  // Polling starts both requests in parallel and never triggers a new launch.
+  if (phase === 'before-send') {
+    const show = await showRequest
+    if (!show.ok || !show.result) {
+      const missing = show.ok === false && show.error?.code === 'agent_unknown'
+      return { show: null, read: null, missing }
+    }
+  }
   const [showEnv, readEnv] = await Promise.all([
-    runOrcaJson<OrcaShowResult>(
-      orcaBin,
-      ['agent', 'show', fullId, '--environment', envName],
-      signal
-    ),
+    showRequest,
     runOrcaJson<OrcaReadResult>(
       orcaBin,
       ['agent', 'read', fullId, '--limit', String(limit), '--environment', envName],
@@ -590,7 +602,8 @@ async function inspectSession(
 
   return {
     show: showEnv.ok ? (showEnv.result ?? null) : null,
-    read: readEnv.ok ? (readEnv.result ?? null) : null
+    read: readEnv.ok ? (readEnv.result ?? null) : null,
+    missing: false
   }
 }
 
@@ -710,7 +723,7 @@ export async function runViaOrcaWorkspaceSession(params: {
   /** Explicit agentId override, or empty ('') to inherit the workspace's default agent. */
   agentId: string
   fallbackDefaultAgentId: string
-  sessionTitle?: string
+  sessionTitle?: string | (() => Promise<string>)
   environment?: string
   workspaceId?: string
   /** `--worktree` selector for the exact workspace (folder workspaces included). */
@@ -772,7 +785,7 @@ export async function runViaOrcaWorkspaceSession(params: {
     : undefined
   let resolvedAgentForPoll = effectiveAgentId
   let mailSubject: string | undefined
-  let closedChat = false
+  let chatWithoutPlace = false
   let sendRequestId: string | undefined
   let terminalBaseline: OrcaReadEntry[] = []
   let baselineUpdatedAt = 0
@@ -781,8 +794,14 @@ export async function runViaOrcaWorkspaceSession(params: {
     handledByOrca: true, resolvedAgentId: resolvedAgentForPoll, resolvedCwd: wt.resolvedPath,
     result: { ok: false, text, error }
   })
-  if (activeBinding) {
-    const check = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName)
+  const check = activeBinding
+    ? await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, 'before-send')
+    : undefined
+  // Only replace a deleted chat before delivery. The stored binding changes
+  // once launch returns a usable session ID, never on a failed launch.
+  const replaceChat = activeBinding?.orcaSurface === 'chat' && check?.missing
+  if (replaceChat) activeBinding = undefined
+  if (activeBinding && check) {
     const places = check.show?.places ?? []
     const place =
       places.find(
@@ -794,14 +813,13 @@ export async function runViaOrcaWorkspaceSession(params: {
           (!params.agentId.trim() || p.agent === params.agentId.trim()) &&
           (!p.worktreeId || !wt.id || p.worktreeId === wt.id)
       )
-    // A closed chat still has an address and readable history. Only a successful
-    // lookup with zero places is evidence of a closed window.
-    closedChat = activeBinding.orcaSurface === 'chat' && check.show?.kind === 'chat' &&
+    // A chat without a reported place is reachable only after both lookups agree.
+    chatWithoutPlace = activeBinding.orcaSurface === 'chat' && check.show?.kind === 'chat' &&
       check.show.places?.length === 0 && check.read?.kind === 'chat' &&
       normalizeUuid(check.show.orcaSessionId ?? '') === activeBinding.orcaSessionId &&
       normalizeUuid(check.read.orcaSessionId ?? '') === activeBinding.orcaSessionId &&
       (!params.agentId || params.agentId === check.read.agent)
-    if ((!place && !closedChat) || (!check.read && place?.kind !== 'terminal')) {
+    if ((!place && !chatWithoutPlace) || (!check.read && place?.kind !== 'terminal')) {
       return failedTurn('Bound Orca session unavailable in this workspace. Select another session or send /new.')
     }
     if ((place ? place.state : check.read?.state) !== 'done' || check.read?.state === 'working') {
@@ -813,8 +831,12 @@ export async function runViaOrcaWorkspaceSession(params: {
     baselineLastMsg = place?.lastAssistantMessage?.trim() ?? ''
   }
 
+  const isNewSession = !activeBinding
   if (!activeBinding) {
-    // Launch a fresh visible Chat / Agent tab inside the target Orca workspace!
+    // Resolve the group name only on launch, including replacement chats.
+    const tabTitle = typeof params.sessionTitle === 'function'
+      ? await params.sessionTitle()
+      : params.sessionTitle ?? '飞书'
     const firstTurnParts: string[] = []
     if (params.systemPrompt?.trim()) {
       firstTurnParts.push(params.systemPrompt.trim())
@@ -835,6 +857,7 @@ export async function runViaOrcaWorkspaceSession(params: {
       '--prompt',
       fullFirstPrompt
     ]
+    if (replaceChat) launchArgs.push('--surface', 'chat')
     if (params.model?.trim()) {
       launchArgs.push('--model', params.model.trim())
     }
@@ -885,7 +908,6 @@ export async function runViaOrcaWorkspaceSession(params: {
       }
     }
 
-    const tabTitle = params.sessionTitle ?? '飞书'
     if (extracted.surface === 'chat') {
       void runOrcaJson(
         orcaBin,
@@ -932,7 +954,13 @@ export async function runViaOrcaWorkspaceSession(params: {
         activeBinding.orcaSurface === 'terminal' && activeBinding.orcaHandle?.startsWith('term_')
           ? activeBinding.orcaHandle
           : `orca_session_id:${activeBinding.orcaSessionId}`
-      if (closedChat) {
+      const tab = activeBinding.orcaSurface === 'chat'
+        ? await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal)
+        : undefined
+      if (chatWithoutPlace && tab === 'unsupported') {
+        return failedTurn('This Orca installation cannot reopen chat tabs. Open the original chat and retry.')
+      }
+      if (chatWithoutPlace || tab === 'reopened') {
         const sent = await runOrcaJson<{
           status: string
           receipt?: { orcaSessionId: string; requestId: string }
@@ -981,7 +1009,9 @@ export async function runViaOrcaWorkspaceSession(params: {
     }
     if (params.signal.aborted) break
 
-    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, sendRequestId ? 100 : 50)
+    const { show, read } = await inspectSession(
+      orcaBin, activeBinding.orcaSessionId, params.signal, envName, 'poll', sendRequestId ? 100 : 50
+    )
     const places = show?.places ?? []
     const place =
       places.find(
@@ -1010,7 +1040,7 @@ export async function runViaOrcaWorkspaceSession(params: {
     if (sendFinished && userIdx < 0) {
       return failedTurn('Orca completed the message, but its reply could not be identified in the chat history.', lastStreamed)
     }
-    if ((hasTranscript || sendRequestId) && userIdx < 0 && params.existingBinding) continue
+    if ((hasTranscript || sendRequestId) && userIdx < 0 && !isNewSession) continue
     const later = entries.slice(userIdx >= 0 ? userIdx + 1 : start)
     const nextUser = later.findIndex(e => e.kind === 'message' && e.role === 'user')
     const afterUser = nextUser < 0 ? later : later.slice(0, nextUser)
@@ -1075,7 +1105,7 @@ export async function runViaOrcaWorkspaceSession(params: {
     const fallbackMsg = place?.lastAssistantMessage?.trim() ?? ''
     const hasNewFallbackMsg =
       !sendRequestId && fallbackMsg.length > 0 &&
-      (!params.existingBinding ||
+      (isNewSession ||
         (place?.updatedAt ?? 0) > baselineUpdatedAt ||
         fallbackMsg !== baselineLastMsg)
 

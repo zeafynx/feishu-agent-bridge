@@ -134077,6 +134077,77 @@ mv ${quote(file("pending"))} ${quote(file("receipt"))}
 }
 __name(deliverChatMail, "deliverChatMail");
 
+// src/worker/agents/orcaChatTab.ts
+import fsPromises from "node:fs/promises";
+import { createRequire } from "node:module";
+import nodePath from "node:path";
+var TIMEOUT_MS = 5e3;
+async function tabRequests(binary, environment, signal) {
+  const resources = nodePath.resolve(await fsPromises.realpath(binary), "..", "..");
+  const load = createRequire(nodePath.join(resources, "app.asar.unpacked", "out", "cli", "runtime", "client.js"));
+  if (environment === "local") {
+    const { RuntimeClient } = load("./client.js");
+    const client = new RuntimeClient(void 0, TIMEOUT_MS, null, null);
+    return async (method, params) => (await client.call(method, params, { signal })).result;
+  }
+  const { getDefaultUserDataPath } = load("./profile/metadata.js");
+  const { resolveRemoteConnection } = load("./pairing/runtime-remote-pairing.js");
+  const { sendRemoteRuntimeRequestOnSocket } = load("../../shared/remote-runtime/requests/remote-runtime-request-socket.js");
+  const { CLI_CLIENT_CAPABILITIES } = load("./connection/websocket-transport.js");
+  const connection = await resolveRemoteConnection(getDefaultUserDataPath(), null, environment);
+  if (!connection) throw new Error("Orca environment unavailable.");
+  const capabilities = [
+    ...CLI_CLIENT_CAPABILITIES,
+    "agent-session.structured.v1",
+    "agent-session.structured.claude.v1",
+    "agent-session.structured.registered-agents.v1",
+    "agent-session.structured.pi-dialogs.v1"
+  ];
+  return async (method, params) => {
+    const response = await sendRemoteRuntimeRequestOnSocket(
+      connection,
+      method,
+      params,
+      TIMEOUT_MS,
+      void 0,
+      void 0,
+      signal,
+      capabilities
+    );
+    if (!response.ok) throw new Error(response.error?.message || "Orca tab request failed.");
+    return response.result;
+  };
+}
+__name(tabRequests, "tabRequests");
+async function reopenMissingChatTab(binary, environment, address, workspaceId, signal) {
+  signal.throwIfAborted();
+  const request = await tabRequests(binary, environment, signal).catch((error) => {
+    if (error.code === "MODULE_NOT_FOUND") return null;
+    throw error;
+  });
+  if (!request) return "unsupported";
+  const { location } = await request("orchestration.partyLocation", { address });
+  if (location?.kind !== "chat" || !location.sessionId || !location.worktreeId || workspaceId && location.worktreeId !== workspaceId.replace(/^id:/, "")) {
+    throw new Error("Could not locate the bound Orca chat in this workspace.");
+  }
+  const { sessionId, worktreeId } = location;
+  const { tabs } = await request(
+    "session.tabs.list",
+    { worktree: `id:${worktreeId}` }
+  );
+  if (tabs.some((tab) => tab.type === "agent-session" && tab.sessionId === sessionId)) return "already-open";
+  signal.throwIfAborted();
+  const opened = await request(
+    "agentSession.reveal",
+    environment === "local" ? { sessionId } : { sessionId, navigation: "caller" }
+  );
+  if (!opened.ok || opened.sessionId !== sessionId || opened.workspaceId !== worktreeId || !opened.readable) {
+    throw new Error("Orca could not reopen the bound chat. Open it manually and retry.");
+  }
+  return "reopened";
+}
+__name(reopenMissingChatTab, "reopenMissingChatTab");
+
 // src/worker/agents/orcaSessionRunner.ts
 function sleep(ms, signal) {
   return new Promise((resolve) => {
@@ -134440,15 +134511,23 @@ async function resolveOrcaWorktreeSelector(orcaBin, workspaceId, cwd, signal, se
   return null;
 }
 __name(resolveOrcaWorktreeSelector, "resolveOrcaWorktreeSelector");
-async function inspectSession(orcaBin, orcaSessionId, signal, environment = "local", limit = 50) {
+async function inspectSession(orcaBin, orcaSessionId, signal, environment, phase, limit = 50) {
   const envName = environment.trim() || "local";
   const fullId = orcaSessionId.startsWith("orca_session_id:") ? orcaSessionId : `orca_session_id:${orcaSessionId}`;
+  const showRequest = runOrcaJson(
+    orcaBin,
+    ["agent", "show", fullId, "--environment", envName],
+    signal
+  );
+  if (phase === "before-send") {
+    const show = await showRequest;
+    if (!show.ok || !show.result) {
+      const missing = show.ok === false && show.error?.code === "agent_unknown";
+      return { show: null, read: null, missing };
+    }
+  }
   const [showEnv, readEnv] = await Promise.all([
-    runOrcaJson(
-      orcaBin,
-      ["agent", "show", fullId, "--environment", envName],
-      signal
-    ),
+    showRequest,
     runOrcaJson(
       orcaBin,
       ["agent", "read", fullId, "--limit", String(limit), "--environment", envName],
@@ -134457,7 +134536,8 @@ async function inspectSession(orcaBin, orcaSessionId, signal, environment = "loc
   ]);
   return {
     show: showEnv.ok ? showEnv.result ?? null : null,
-    read: readEnv.ok ? readEnv.result ?? null : null
+    read: readEnv.ok ? readEnv.result ?? null : null,
+    missing: false
   };
 }
 __name(inspectSession, "inspectSession");
@@ -134578,7 +134658,7 @@ async function runViaOrcaWorkspaceSession(params) {
   } : void 0;
   let resolvedAgentForPoll = effectiveAgentId;
   let mailSubject;
-  let closedChat = false;
+  let chatWithoutPlace = false;
   let sendRequestId;
   let terminalBaseline = [];
   let baselineUpdatedAt = 0;
@@ -134589,16 +134669,18 @@ async function runViaOrcaWorkspaceSession(params) {
     resolvedCwd: wt.resolvedPath,
     result: { ok: false, text, error }
   }), "failedTurn");
-  if (activeBinding) {
-    const check = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName);
+  const check = activeBinding ? await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, "before-send") : void 0;
+  const replaceChat = activeBinding?.orcaSurface === "chat" && check?.missing;
+  if (replaceChat) activeBinding = void 0;
+  if (activeBinding && check) {
     const places = check.show?.places ?? [];
     const place = places.find(
       (p) => p.orcaSessionId && normalizeUuid(p.orcaSessionId) === activeBinding.orcaSessionId
     ) ?? places.find(
       (p) => p.kind === activeBinding.orcaSurface && (!params.agentId.trim() || p.agent === params.agentId.trim()) && (!p.worktreeId || !wt.id || p.worktreeId === wt.id)
     );
-    closedChat = activeBinding.orcaSurface === "chat" && check.show?.kind === "chat" && check.show.places?.length === 0 && check.read?.kind === "chat" && normalizeUuid(check.show.orcaSessionId ?? "") === activeBinding.orcaSessionId && normalizeUuid(check.read.orcaSessionId ?? "") === activeBinding.orcaSessionId && (!params.agentId || params.agentId === check.read.agent);
-    if (!place && !closedChat || !check.read && place?.kind !== "terminal") {
+    chatWithoutPlace = activeBinding.orcaSurface === "chat" && check.show?.kind === "chat" && check.show.places?.length === 0 && check.read?.kind === "chat" && normalizeUuid(check.show.orcaSessionId ?? "") === activeBinding.orcaSessionId && normalizeUuid(check.read.orcaSessionId ?? "") === activeBinding.orcaSessionId && (!params.agentId || params.agentId === check.read.agent);
+    if (!place && !chatWithoutPlace || !check.read && place?.kind !== "terminal") {
       return failedTurn("Bound Orca session unavailable in this workspace. Select another session or send /new.");
     }
     if ((place ? place.state : check.read?.state) !== "done" || check.read?.state === "working") {
@@ -134609,7 +134691,9 @@ async function runViaOrcaWorkspaceSession(params) {
     baselineUpdatedAt = place?.updatedAt ?? 0;
     baselineLastMsg = place?.lastAssistantMessage?.trim() ?? "";
   }
+  const isNewSession = !activeBinding;
   if (!activeBinding) {
+    const tabTitle = typeof params.sessionTitle === "function" ? await params.sessionTitle() : params.sessionTitle ?? "\u98DE\u4E66";
     const firstTurnParts = [];
     if (params.systemPrompt?.trim()) {
       firstTurnParts.push(params.systemPrompt.trim());
@@ -134629,6 +134713,7 @@ async function runViaOrcaWorkspaceSession(params) {
       "--prompt",
       fullFirstPrompt
     ];
+    if (replaceChat) launchArgs.push("--surface", "chat");
     if (params.model?.trim()) {
       launchArgs.push("--model", params.model.trim());
     }
@@ -134674,7 +134759,6 @@ async function runViaOrcaWorkspaceSession(params) {
         }
       };
     }
-    const tabTitle = params.sessionTitle ?? "\u98DE\u4E66";
     if (extracted.surface === "chat") {
       void runOrcaJson(
         orcaBin,
@@ -134714,7 +134798,11 @@ ${FEISHU_RULES}`;
     if (activeBinding.orcaSurface === "chat") mailSubject = subject;
     try {
       const targetAddress = activeBinding.orcaSurface === "terminal" && activeBinding.orcaHandle?.startsWith("term_") ? activeBinding.orcaHandle : `orca_session_id:${activeBinding.orcaSessionId}`;
-      if (closedChat) {
+      const tab = activeBinding.orcaSurface === "chat" ? await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal) : void 0;
+      if (chatWithoutPlace && tab === "unsupported") {
+        return failedTurn("This Orca installation cannot reopen chat tabs. Open the original chat and retry.");
+      }
+      if (chatWithoutPlace || tab === "reopened") {
         const sent = await runOrcaJson(orcaBin, ["agent", "send", targetAddress, `Subject: ${subject}
 
 ${body}`, "--environment", envName], params.signal);
@@ -134762,7 +134850,14 @@ ${body}`, "--environment", envName], params.signal);
       await sleep(650, params.signal);
     }
     if (params.signal.aborted) break;
-    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, sendRequestId ? 100 : 50);
+    const { show, read } = await inspectSession(
+      orcaBin,
+      activeBinding.orcaSessionId,
+      params.signal,
+      envName,
+      "poll",
+      sendRequestId ? 100 : 50
+    );
     const places = show?.places ?? [];
     const place = places.find(
       (p) => p.orcaSessionId && normalizeUuid(p.orcaSessionId) === activeBinding.orcaSessionId
@@ -134783,7 +134878,7 @@ ${body}`, "--environment", envName], params.signal);
     if (sendFinished && userIdx < 0) {
       return failedTurn("Orca completed the message, but its reply could not be identified in the chat history.", lastStreamed);
     }
-    if ((hasTranscript || sendRequestId) && userIdx < 0 && params.existingBinding) continue;
+    if ((hasTranscript || sendRequestId) && userIdx < 0 && !isNewSession) continue;
     const later = entries.slice(userIdx >= 0 ? userIdx + 1 : start);
     const nextUser = later.findIndex((e) => e.kind === "message" && e.role === "user");
     const afterUser = nextUser < 0 ? later : later.slice(0, nextUser);
@@ -134827,7 +134922,7 @@ ${body}`, "--environment", envName], params.signal);
       };
     }
     const fallbackMsg = place?.lastAssistantMessage?.trim() ?? "";
-    const hasNewFallbackMsg = !sendRequestId && fallbackMsg.length > 0 && (!params.existingBinding || (place?.updatedAt ?? 0) > baselineUpdatedAt || fallbackMsg !== baselineLastMsg);
+    const hasNewFallbackMsg = !sendRequestId && fallbackMsg.length > 0 && (isNewSession || (place?.updatedAt ?? 0) > baselineUpdatedAt || fallbackMsg !== baselineLastMsg);
     if (isSettled && (assistantText.length > 0 || userIdx >= 0 || !hasTranscript && hasNewFallbackMsg)) {
       const finalReply = assistantText || (hasNewFallbackMsg ? fallbackMsg : "");
       if (finalReply) {
@@ -139414,12 +139509,12 @@ ${enriched.warnings.join("\n")}` : "";
           safetyMode: params.bot.safetyMode,
           signal: controller.signal,
           orcaContext: {
-            sessionTitle: existingBinding ? void 0 : await newSessionTitle(
+            sessionTitle: /* @__PURE__ */ __name(() => newSessionTitle(
               params.client,
               params.chatId,
               params.chatType,
               params.bot.name
-            ),
+            ), "sessionTitle"),
             existingBinding,
             onBinding: /* @__PURE__ */ __name(async (binding) => {
               if (this.sessions.isBoundElsewhere(

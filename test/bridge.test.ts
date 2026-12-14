@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { createRequire } from 'node:module'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -486,7 +487,9 @@ describe('Feishu mention routing', () => {
     const adapter = {
       displayName: 'Test agent',
       run: async ({ orcaContext }: { orcaContext: OrcaRunContext }) => {
-        runs.push([orcaContext.sessionTitle, orcaContext.existingBinding?.orcaSessionId])
+        const { sessionTitle, existingBinding } = orcaContext
+        const title = existingBinding ? undefined : typeof sessionTitle === 'function' ? await sessionTitle() : sessionTitle
+        runs.push([title, existingBinding?.orcaSessionId])
         if (!orcaContext.existingBinding) {
           await orcaContext.onBinding({ orcaSessionId: 'session-1', orcaHandle: 'chat-1', orcaSurface: 'chat' })
         }
@@ -916,25 +919,177 @@ describe('SessionStore', () => {
   })
 })
 
-describe('Closed bound Orca chats', () => {
-  for (const scenario of ['closed', 'busy', 'lookup failed', 'send refused'] as const) {
-    it(`handles a bound chat when ${scenario}`, async (t) => {
-      const id = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
-      const address = `orca_session_id:${id}`
+describe('Deleted Orca chat bindings', () => {
+  for (const scenario of ['deleted', 'launch failed', 'history unavailable', 'unavailable host', 'missing terminal'] as const) {
+    it(`handles a binding when ${scenario}`, async (t) => {
       const previousCli = process.env.ORCA_CLI_COMMAND
       process.env.ORCA_CLI_COMMAND = process.execPath
       t.after(() => {
         if (previousCli) process.env.ORCA_CLI_COMMAND = previousCli
         else delete process.env.ORCA_CLI_COMMAND
       })
+      const oldId = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
+      const newId = '82c1874f-0c81-49ea-9637-803dd10e7c6e'
+      const original = {
+        orcaSessionId: oldId, orcaHandle: `orca_session_id:${oldId}`,
+        orcaSurface: scenario === 'missing terminal' ? 'terminal' as const : 'chat' as const
+      }
+      const sessions = new SessionStore()
+      const group = { botId: 'bot', sessionKey: 'group:team', chatId: 'team', chatType: 'group' as const }
+      await sessions.bindOrcaSession({ ...group, ...original })
+      await sessions.markContextSynced(group.botId, group.sessionKey)
+      const spawn = childProcess.spawn.bind(childProcess)
+      const originalQueries: string[] = []
+      const launches: string[][] = []
+      const titles: string[] = []
+      let bindings = 0
+      t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
+        assert.equal(args[args.indexOf('--environment') + 1], 'test-host')
+        const command = args.slice(0, 2).join(' ')
+        let result: unknown
+        let code: string | undefined
+        if (command === 'worktree list' || command === 'worktree ps') {
+          result = { worktrees: [] }
+        } else if (command === 'agent show' || command === 'agent read') {
+          if (args[2] === original.orcaHandle) {
+            originalQueries.push(command)
+            if (scenario === 'history unavailable' && command === 'agent show') {
+              result = { kind: 'chat', orcaSessionId: oldId, places: [] }
+            } else {
+              code = scenario === 'unavailable host' || scenario === 'history unavailable'
+                ? 'agent_unavailable' : 'agent_unknown'
+            }
+          } else {
+            assert.equal(args[2], `orca_session_id:${newId}`)
+            result = command === 'agent show'
+              ? { kind: 'chat', orcaSessionId: newId, places: [{ orcaSessionId: newId, state: 'done' }] }
+              : { kind: 'chat', state: 'done', entries: [
+                  { kind: 'message', role: 'user', text: '在吗？' },
+                  { kind: 'message', role: 'assistant', text: '在的' }
+                ] }
+          }
+        } else if (command === 'agent launch') {
+          launches.push(args)
+          if (scenario === 'launch failed') code = 'launch_failed'
+          result = { outcome: { kind: 'structured', sessionId: newId } }
+        } else if (command === 'chat rename') {
+          assert.equal(args[args.indexOf('--session') + 1], newId)
+          titles.push(args[args.indexOf('--name') + 1]!)
+          result = {}
+        } else assert.fail(`Unexpected command: ${command}`)
+        const response = code ? { ok: false, error: { code, message: code } } : { ok: true, result }
+        return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(response)])
+      })
+      const run = await runViaOrcaWorkspaceSession({
+        agentId: 'codex', fallbackDefaultAgentId: 'codex', environment: 'test-host',
+        workspaceId: 'folder:team', workspaceSelector: 'folder:team', existingBinding: original,
+        sessionTitle: async () => '产品群 · 飞书 · 助手', model: 'test-model',
+        userPrompt: '在吗？', systemPrompt: '团队助手', injectSystemPrompt: false,
+        safetyMode: 'read-only', signal: AbortSignal.timeout(8000),
+        onBinding: async (binding) => {
+          bindings++
+          await sessions.bindOrcaSession({ ...group, ...binding })
+        }
+      })
+      const success = scenario === 'deleted'
+      assert.deepEqual(originalQueries, scenario === 'history unavailable' ? ['agent show', 'agent read'] : ['agent show'])
+      assert.equal(launches.length, success || scenario === 'launch failed' ? 1 : 0)
+      if (launches[0]) {
+        const args = launches[0]
+        assert.ok(!args.includes('--focus'))
+        assert.equal(args[args.indexOf('--surface') + 1], 'chat')
+        assert.equal(args[args.indexOf('--worktree') + 1], 'folder:team')
+        assert.equal(args[args.indexOf('--model') + 1], 'test-model')
+        assert.match(args[args.indexOf('--prompt') + 1]!, /^团队助手[\s\S]+STRICT_READ_ONLY_MODE[\s\S]+在吗？$/)
+      }
+      assert.deepEqual(titles, success ? ['产品群 · 飞书 · 助手'] : [])
+      assert.equal(bindings, success ? 1 : 0)
+      const stored = sessions.get(group.botId, group.sessionKey)!
+      assert.equal(stored.orcaSessionId, success ? newId : oldId)
+      assert.equal(stored.orcaHandle, `orca_session_id:${stored.orcaSessionId}`)
+      assert.equal(stored.contextSynced, !success)
+      assert.equal(run.result?.ok, success, run.result?.error)
+      if (success) assert.equal(run.result?.text, '在的')
+    })
+  }
+})
+
+describe('Bound Orca chat tabs', () => {
+  for (const scenario of ['closed', 'remote', 'running without tab', 'tab already open', 'open with status', 'wrong workspace', 'open refused',
+    'busy', 'lookup failed', 'send refused'] as const) {
+    it(`handles a bound chat when ${scenario}`, async (t) => {
+      const id = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
+      const address = `orca_session_id:${id}`
+      const sessionId = '4d370b91-a176-4d8d-9ef1-6ddf75ed0cec' // current session after /clear
+      const relay = scenario === 'open with status'
+      const environment = scenario === 'remote' || relay ? 'test-host' : 'local'
+      const workspaceId = 'folder:bot'
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fab-chat-tab-'))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const cli = path.join(root, 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca')
+      await mkdir(path.dirname(cli))
+      await writeFile(cli, '', { mode: 0o755 })
+      const previousCli = process.env.ORCA_CLI_COMMAND
+      process.env.ORCA_CLI_COMMAND = cli
+      t.after(() => {
+        if (previousCli) process.env.ORCA_CLI_COMMAND = previousCli
+        else delete process.env.ORCA_CLI_COMMAND
+      })
       const spawn = childProcess.spawn.bind(childProcess)
       const sent: string[] = []
+      const requests: unknown[] = []
+      let tabOpen = scenario === 'tab already open' || relay
+      function rpc(method: string, params: unknown) {
+        requests.push([method, params])
+        switch (method) {
+          case 'orchestration.partyLocation':
+            return { location: { kind: 'chat', sessionId,
+              worktreeId: scenario === 'wrong workspace' ? 'folder:other' : workspaceId } }
+          case 'session.tabs.list':
+            return { tabs: [{ type: 'agent-session', sessionId: 'foreground' },
+              ...(tabOpen ? [{ type: 'agent-session', sessionId }] : [])] }
+          case 'agentSession.reveal':
+            tabOpen = scenario !== 'open refused'
+            return { ok: tabOpen, sessionId, workspaceId, readable: true }
+          default: assert.fail(`Unexpected RPC: ${method}`)
+        }
+      }
+      // Supply the packaged client beside the mock CLI, never the developer's live Orca.
+      const out = path.join(root, 'app.asar.unpacked', 'out')
+      const load = createRequire(import.meta.url)
+      async function stubModule(name: string, exports: object) {
+        const file = path.join(out, name)
+        await mkdir(path.dirname(file), { recursive: true })
+        await writeFile(file, '')
+        Object.assign(load(file), exports)
+      }
+      if (environment === 'local') {
+        await stubModule('cli/runtime/client.js', {
+          RuntimeClient: class {
+            call(method: string, params: unknown) { return { result: rpc(method, params) } }
+          }
+        })
+      } else {
+        await stubModule('cli/runtime/profile/metadata.js', { getDefaultUserDataPath: () => root })
+        await stubModule('cli/runtime/pairing/runtime-remote-pairing.js', {
+          resolveRemoteConnection: (_path: string, _code: null, host: string) => host
+        })
+        await stubModule('cli/runtime/connection/websocket-transport.js', { CLI_CLIENT_CAPABILITIES: [] })
+        await stubModule('shared/remote-runtime/requests/remote-runtime-request-socket.js', {
+          sendRemoteRuntimeRequestOnSocket(host: string, method: string, params: unknown, ...args: unknown[]) {
+            assert.equal(host, environment)
+            assert.ok((args.at(-1) as string[]).includes('agent-session.structured.v1'))
+            return { ok: true, result: rpc(method, params) }
+          }
+        })
+      }
       let waits = 0
       t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
         const command = args.slice(0, 2).join(' ')
         let result: unknown
         let error: string | undefined
-        assert.equal(args[args.indexOf('--environment') + 1], 'test-host')
+        assert.ok(!args.includes('--focus'))
+        assert.equal(args[args.indexOf('--environment') + 1], environment)
         switch (command) {
           case 'worktree list':
           case 'worktree ps':
@@ -942,7 +1097,8 @@ describe('Closed bound Orca chats', () => {
             break
           case 'agent show':
             assert.equal(args[2], address)
-            result = { orcaSessionId: id, kind: 'chat', places: [] }
+            result = { orcaSessionId: id, kind: 'chat', places: relay || scenario === 'running without tab'
+              ? [{ orcaSessionId: id, kind: 'chat', state: 'done', agent: 'codex', worktreeId: workspaceId }] : [] }
             if (scenario === 'lookup failed') error = 'Host unavailable'
             break
           case 'agent read':
@@ -951,13 +1107,28 @@ describe('Closed bound Orca chats', () => {
               state: scenario === 'busy' ? 'working' : 'done',
               entries: [
                 { kind: 'message', role: 'assistant', text: 'Old answer' },
-                ...(sent.length && waits > 1 ? [
+                ...(sent.length && (relay || waits > 1) ? [
                   { kind: 'message', role: 'user', text: sent[0] },
                   { kind: 'message', role: 'assistant', text: 'Answer from the original chat' }
                 ] : [])
               ] }
             break
+          case 'terminal create':
+            assert.ok(relay)
+            result = { terminal: { handle: 'term_relay' } }
+            break
+          case 'orchestration send':
+            assert.ok(relay)
+            assert.equal(args[args.indexOf('--to') + 1], address)
+            sent.push(`Subject: ${args[args.indexOf('--subject') + 1]}`)
+            result = {}
+            break
+          case 'terminal close':
+            assert.ok(relay)
+            result = {}
+            break
           case 'agent send':
+            assert.ok(tabOpen, 'the bound chat must be open before delivery')
             assert.equal(args[2], address)
             assert.match(args[3]!, /Follow up here/)
             sent.push(args[3]!)
@@ -975,16 +1146,25 @@ describe('Closed bound Orca chats', () => {
         return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(response)])
       })
       const run = await runViaOrcaWorkspaceSession({
-        agentId: 'codex', fallbackDefaultAgentId: 'codex', environment: 'test-host',
-        workspaceId: 'folder:bot', workspaceSelector: 'folder:bot',
+        agentId: 'codex', fallbackDefaultAgentId: 'codex', environment,
+        workspaceId, workspaceSelector: workspaceId,
         existingBinding: { orcaSessionId: id, orcaHandle: address, orcaSurface: 'chat' },
         userPrompt: 'Follow up here', safetyMode: 'confirm', signal: AbortSignal.timeout(8000),
         onBinding: () => assert.fail('The original binding must be kept')
       })
-      assert.equal(sent.length, scenario === 'busy' || scenario === 'lookup failed' ? 0 : 1)
-      assert.equal(waits, scenario === 'closed' ? 2 : 0)
-      assert.equal(run.result?.ok, scenario === 'closed')
-      if (scenario === 'closed') assert.equal(run.result?.text, 'Answer from the original chat')
+      const success = relay || ['closed', 'remote', 'running without tab', 'tab already open'].includes(scenario)
+      const expected = [
+        ['orchestration.partyLocation', { address }],
+        ['session.tabs.list', { worktree: `id:${workspaceId}` }],
+        ['agentSession.reveal', scenario === 'remote' ? { sessionId, navigation: 'caller' } : { sessionId }]
+      ]
+      const count = scenario === 'busy' || scenario === 'lookup failed' ? 0
+        : scenario === 'wrong workspace' ? 1 : scenario === 'tab already open' || relay ? 2 : 3
+      assert.deepEqual(requests, expected.slice(0, count))
+      assert.equal(sent.length, success || scenario === 'send refused' ? 1 : 0)
+      assert.equal(waits, success && !relay ? 2 : 0)
+      assert.equal(run.result?.ok, success, run.result?.error)
+      if (success) assert.equal(run.result?.text, 'Answer from the original chat')
     })
   }
 })
