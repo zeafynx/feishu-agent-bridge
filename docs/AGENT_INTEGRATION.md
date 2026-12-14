@@ -58,7 +58,7 @@ Agent inheritance: an empty `BotConfig.agentId` means “use the bound workspace
 
 A turn can contain several assistant messages (tool/image progress plus the final answer). The bridge uses **message order**, not text matching: only the turn's last assistant message becomes the card body; earlier assistant messages are passed as `processNotes` and rendered inside the existing collapsible `collapsible_panel`. No substring filtering or content-based truncation is used.
 
-The execution-confirmation card is a compact 1.0 card: header status, Agent/workspace fields, a quoted task preview, a one-line scope note, and `✅ 确认执行` / `取消` actions. Resolved cards replace the buttons with a status note.
+The execution-confirmation card shows the task preview with `确认执行` and `取消` buttons. When workspace details are enabled, the working directory and any configured model appear above the task. Resolved cards replace the buttons with a status note.
 
 Quick replies are entirely model-generated: the prompt asks for one final `<followups>a | b | c</followups>` line only when a natural next step exists. `extractAiFollowUps()` strips the tag, drops generic/over-long items, and keeps at most three; P2P uses Feishu `pushFollowUp` bubbles, group/topic cards use callback buttons. There is no static fallback set, so a reply without a tag shows no quick entries.
 

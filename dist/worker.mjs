@@ -137050,17 +137050,14 @@ function buildProactiveAlertCard(params) {
 }
 __name(buildProactiveAlertCard, "buildProactiveAlertCard");
 function buildConfirmCard(params) {
-  const location = params.cwd || params.workspaceName || "(default)";
-  const meta = [`**${params.agentName || "Agent"}**`];
+  const elements = [];
   if (params.showWorkspace !== false) {
-    meta.push(`\`${location}\``);
+    const location = params.cwd || params.workspaceName || "(default)";
+    const meta = [`\`${location}\``];
     if (params.model?.trim()) meta.push(`\`${params.model.trim()}\``);
+    elements.push({ tag: "markdown", content: meta.join("  \xB7  ") });
   }
-  const elements = [
-    { tag: "markdown", content: meta.join("  \xB7  ") },
-    { tag: "hr" },
-    { tag: "markdown", content: params.promptPreview || "\uFF08\u7A7A\u4EFB\u52A1\uFF09" }
-  ];
+  elements.push({ tag: "markdown", content: params.promptPreview || "\uFF08\u7A7A\u4EFB\u52A1\uFF09" });
   if (!params.resolved) {
     elements.push({
       tag: "action",
@@ -139019,7 +139016,6 @@ ${enriched.warnings.join("\n")}` : "";
       promptPreview: `[Confirm] ${params.prompt.length} chars`
     });
     const cardJson = confirm.card ? JSON.stringify(confirm.card) : buildConfirmCard({
-      agentName: confirm.agentName,
       model: params.model,
       workspaceName: confirm.workspaceName,
       cwd: confirm.cwd,
@@ -139199,7 +139195,6 @@ ${enriched.warnings.join("\n")}` : "";
       };
     }
     this.pendingConfirms.delete(payload.token);
-    const adapter = this.agents.getAdapter(pending.agentId);
     const preview = pending.prompt.length > 160 ? `${pending.prompt.slice(0, 160)}\u2026` : pending.prompt;
     if (payload.action === "reject") {
       this.upsertTask({
@@ -139216,7 +139211,6 @@ ${enriched.warnings.join("\n")}` : "";
       });
       const updatedCard = JSON.parse(
         buildConfirmCard({
-          agentName: adapter?.displayName ?? pending.agentId,
           model: pending.model,
           workspaceName: pending.workspaceName,
           cwd: pending.cwd,
@@ -139261,7 +139255,6 @@ ${enriched.warnings.join("\n")}` : "";
     });
     const approvedCard = JSON.parse(
       buildConfirmCard({
-        agentName: adapter?.displayName ?? pending.agentId,
         model: pending.model,
         cwd: pending.cwd,
         promptPreview: preview,
@@ -139338,7 +139331,7 @@ ${enriched.warnings.join("\n")}` : "";
           replyToMessageId: params.replyToMessageId,
           replyInThread,
           title: `${params.bot.name} \xB7 \u601D\u8003\u4E0E\u6267\u884C\u4E2D\u2026`,
-          initialBody: "\u6B63\u5728\u8FDE\u63A5 Orca \u4F1A\u8BDD\u2026",
+          initialBody: "\u6B63\u5728\u8FDE\u63A5\u2026",
           footer: `${adapter.displayName} \xB7 ${params.bot.safetyMode}`,
           voiceTranscript: params.voiceTranscript,
           mergedCount: params.mergedCount,
@@ -140268,20 +140261,16 @@ ${prompt}`;
 // src/worker/plugins/builtins/approvalCardPrivacy.ts
 var DOC = `### \u5BA1\u6279\u5361\u9690\u79C1
 
-\u542F\u7528\u540E\uFF0C\u786E\u8BA4\u5361\u7B2C\u4E00\u884C\u7684 **Agent \u540D\u79F0** \u4ECD\u4F1A\u663E\u793A\uFF0C\u4F46\u672C\u5730\u5DE5\u4F5C\u76EE\u5F55\u3001\u5DE5\u4F5C\u533A\u8DEF\u5F84\u548C\u6A21\u578B\u4F1A\u88AB\u9690\u85CF\u3002
-
-- **\u663E\u793A\u5DE5\u4F5C\u76EE\u5F55** \u6253\u5F00\uFF1A\u4FDD\u6301\u539F\u6709 \`Agent \xB7 \u8DEF\u5F84 \xB7 \u6A21\u578B\` \u6837\u5F0F\u3002
-- **\u663E\u793A\u5DE5\u4F5C\u76EE\u5F55** \u5173\u95ED\uFF1A\u53EA\u663E\u793A \`Agent\`\uFF0C\u9002\u5408\u7FA4\u804A\u3001\u8F6C\u53D1\u6216\u622A\u56FE\u573A\u666F\u3002
+- \u6253\u5F00 **\u663E\u793A\u5DE5\u4F5C\u76EE\u5F55** \u65F6\uFF0C\u4EFB\u52A1\u6B63\u6587\u4E0A\u65B9\u4F1A\u663E\u793A\u5DE5\u4F5C\u8DEF\u5F84\u548C\u5DF2\u914D\u7F6E\u7684\u6A21\u578B\u3002
+- \u5173\u95ED\u65F6\uFF0C\u786E\u8BA4\u5361\u76F4\u63A5\u4ECE\u4EFB\u52A1\u6B63\u6587\u5F00\u59CB\u3002
 - \u8BE5\u8BBE\u7F6E\u540C\u65F6\u4F5C\u7528\u4E8E\u5F85\u5BA1\u6279\u5361\u7247\uFF0C\u4EE5\u53CA\u6279\u51C6/\u53D6\u6D88\u540E\u7684\u5361\u7247\u3002
 - \u4EFB\u52A1\u672C\u8EAB\u7684\u5DE5\u4F5C\u76EE\u5F55\u4E0D\u4F1A\u6539\u53D8\uFF0CAgent \u4ECD\u5728\u539F\u6765\u7684\u5DE5\u4F5C\u533A\u6267\u884C\u3002
 
 \u63D2\u4EF6\u53EA\u6539\u786E\u8BA4\u5361\u7684\u5C55\u793A\uFF0C\u4E0D\u6539\u53D8\u5BA1\u6279\u6743\u9650\u3001\u4EFB\u52A1\u5185\u5BB9\u6216\u6267\u884C\u8DEF\u5F84\u3002`;
 var DOC_EN = `### Approval Card Privacy
 
-When enabled, the confirmation card still shows the **agent name**, but hides the local working directory, workspace path and model.
-
-- **Show working directory** on: keep the original \`Agent \xB7 path \xB7 model\` line.
-- **Show working directory** off: show only \`Agent\`, suitable for group chats, forwards and screenshots.
+- Enable **Show working directory** to display the working path and any configured model above the task.
+- With the setting off, the card starts with the task.
 - The setting applies to the pending card and the approved/rejected card.
 - The task still runs in the same working directory; only the card presentation changes.
 
@@ -140293,8 +140282,8 @@ var approvalCardPrivacyPlugin = {
     nameEn: "Approval Card Privacy",
     version: "1.0.0",
     author: "Feishu Agent Bridge",
-    description: "\u9690\u85CF\u5BA1\u6279\u5361\u4E2D\u7684\u672C\u5730\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u53EA\u663E\u793A Agent \u540D\u79F0\uFF0C\u9002\u5408\u7FA4\u804A\u3001\u8F6C\u53D1\u548C\u622A\u56FE\u3002",
-    descriptionEn: "Hide local working directories from approval cards and show only the agent name.",
+    description: "\u9690\u85CF\u5BA1\u6279\u5361\u4E2D\u7684\u5DE5\u4F5C\u76EE\u5F55\u548C\u6A21\u578B\uFF0C\u9002\u5408\u7FA4\u804A\u3001\u8F6C\u53D1\u548C\u622A\u56FE\u3002",
+    descriptionEn: "Hide working directories and model names on approval cards.",
     category: "presentation",
     builtin: true,
     defaultEnabled: false,
@@ -140308,8 +140297,8 @@ var approvalCardPrivacyPlugin = {
         labelEn: "Show working directory in approval cards",
         type: "boolean",
         defaultValue: false,
-        description: "\u5173\u95ED\u540E\u786E\u8BA4\u5361\u53EA\u663E\u793A Agent \u540D\u79F0\uFF0C\u4E0D\u663E\u793A\u672C\u5730\u8DEF\u5F84\u548C\u6A21\u578B\u3002",
-        descriptionEn: "When off, the confirmation card shows only the agent name."
+        description: "\u5173\u95ED\u540E\uFF0C\u786E\u8BA4\u5361\u76F4\u63A5\u4ECE\u4EFB\u52A1\u6B63\u6587\u5F00\u59CB\u3002",
+        descriptionEn: "When off, the card starts with the task."
       }
     ]
   },

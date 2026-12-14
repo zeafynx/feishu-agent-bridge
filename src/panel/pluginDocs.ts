@@ -142,7 +142,7 @@ export const PLUGIN_API_DOC_MD = `# 插件开发接口文档
 
 ### 审批卡隐藏工作目录（\`approval-card-privacy\`）
 
-- 默认隐藏审批卡里的工作区、路径和模型，只保留 Agent 名称。
+- 默认隐藏工作区、路径和模型，审批卡直接从任务正文开始。
 - 同时作用于待审批、已批准和已拒绝卡片。
 - 只改变展示，不改变真实执行目录、权限或任务参数。
 
@@ -365,7 +365,7 @@ Four official plugins are available. All are disabled by default and cannot be u
 
 ### Approval Card Privacy (\`approval-card-privacy\`)
 
-- Hides workspace, local path, and model by default while keeping the Agent name.
+- With workspace details hidden, the approval card starts with the task.
 - Applies to pending, approved, and rejected cards.
 - Presentation only; execution directory, permissions, and task parameters do not change.
 

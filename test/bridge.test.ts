@@ -536,6 +536,8 @@ describe('Feishu mention routing', () => {
       const confirm = JSON.parse(approval.data.content).elements.find((element: { tag: string }) => element.tag === 'action')
       await pipeline.handleCardAction(bot, client, { ...confirm.actions[0].value, operatorOpenId: 'ou_member' })
       await completed
+      const progress = JSON.parse(replies.at(-1)!.data.content)
+      assert.equal(progress.body.elements.find((el: { element_id?: string }) => el.element_id === 'main_md')?.content, '正在连接…')
       assert.equal(updates.at(-1)?.path.message_id, `om_reply_${replies.length}`)
       assert.match(updates.at(-1)?.data.content ?? '', /测试任务已完成/)
     }
@@ -850,20 +852,23 @@ describe('Feishu card structure', () => {
   })
 
   it('builds a compact confirm card with clear actions', () => {
-    const card = JSON.parse(
-      buildConfirmCard({
-        agentName: 'Pi',
-        model: 'gpt-5.4',
-        workspaceName: 'iLocal',
-        cwd: '/Users/evan/.orca/bots/ilocal',
-        promptPreview: '看看Yoki版本',
-        token: 't',
-        botId: 'b'
-      })
-    ) as {
+    const params = {
+      model: 'gpt-5.4',
+      cwd: '/Users/evan/.orca/bots/ilocal',
+      promptPreview: '看看Yoki版本',
+      token: 't',
+      botId: 'b'
+    }
+    const card = JSON.parse(buildConfirmCard(params)) as {
       elements: Array<Record<string, unknown>>
     }
-    assert.equal(card.elements.some((el) => el.tag === 'hr'), true)
+    assert.deepEqual(card.elements.map(el => el.tag), ['markdown', 'markdown', 'action'])
+    assert.equal(card.elements[0]?.content, '`/Users/evan/.orca/bots/ilocal`  ·  `gpt-5.4`')
+    for (const resolved of [undefined, 'approved', 'rejected', 'expired'] as const) {
+      const compact = JSON.parse(buildConfirmCard({ ...params, showWorkspace: false, resolved }))
+      assert.deepEqual(compact.elements.map((el: { tag: string }) => el.tag), ['markdown', resolved ? 'note' : 'action'])
+      assert.equal(compact.elements[0].content, params.promptPreview)
+    }
     const action = card.elements.find((el) => el.tag === 'action') as
       | { actions?: Array<{ text?: { content?: string } }> }
       | undefined

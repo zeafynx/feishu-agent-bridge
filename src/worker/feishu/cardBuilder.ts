@@ -336,31 +336,24 @@ export function buildProactiveAlertCard(params: {
 }
 
 export function buildConfirmCard(params: {
-  agentName: string
   model?: string
   workspaceName?: string
   cwd: string
   promptPreview: string
   token: string
   botId: string
-  /** false hides the workspace path and model, leaving only the agent name. */
+  /** false hides the workspace and model line. */
   showWorkspace?: boolean
   resolved?: 'approved' | 'rejected' | 'expired'
 }): string {
-  // Keep this card deliberately small: one metadata line, a divider, the task,
-  // and two buttons. No header, fields, or explanatory note.
-  const location = params.cwd || params.workspaceName || '(default)'
-  const meta = [`**${params.agentName || 'Agent'}**`]
+  const elements: Record<string, unknown>[] = []
   if (params.showWorkspace !== false) {
-    meta.push(`\`${location}\``)
+    const location = params.cwd || params.workspaceName || '(default)'
+    const meta = [`\`${location}\``]
     if (params.model?.trim()) meta.push(`\`${params.model.trim()}\``)
+    elements.push({ tag: 'markdown', content: meta.join('  ·  ') })
   }
-
-  const elements: Record<string, unknown>[] = [
-    { tag: 'markdown', content: meta.join('  ·  ') },
-    { tag: 'hr' },
-    { tag: 'markdown', content: params.promptPreview || '（空任务）' }
-  ]
+  elements.push({ tag: 'markdown', content: params.promptPreview || '（空任务）' })
 
   if (!params.resolved) {
     elements.push({

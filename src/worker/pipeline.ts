@@ -1106,7 +1106,6 @@ export class MessagePipeline {
     const cardJson = confirm.card
       ? JSON.stringify(confirm.card)
       : buildConfirmCard({
-          agentName: confirm.agentName,
           model: params.model,
           workspaceName: confirm.workspaceName,
           cwd: confirm.cwd,
@@ -1315,7 +1314,6 @@ export class MessagePipeline {
     }
 
     this.pendingConfirms.delete(payload.token)
-    const adapter = this.agents.getAdapter(pending.agentId)
     const preview =
       pending.prompt.length > 160 ? `${pending.prompt.slice(0, 160)}…` : pending.prompt
 
@@ -1334,7 +1332,6 @@ export class MessagePipeline {
       })
       const updatedCard = JSON.parse(
         buildConfirmCard({
-          agentName: adapter?.displayName ?? pending.agentId,
           model: pending.model,
           workspaceName: pending.workspaceName,
           cwd: pending.cwd,
@@ -1383,7 +1380,6 @@ export class MessagePipeline {
 
     const approvedCard = JSON.parse(
       buildConfirmCard({
-        agentName: adapter?.displayName ?? pending.agentId,
         model: pending.model,
         cwd: pending.cwd,
         promptPreview: preview,
@@ -1500,7 +1496,7 @@ export class MessagePipeline {
           replyToMessageId: params.replyToMessageId,
           replyInThread,
           title: `${params.bot.name} · 思考与执行中…`,
-          initialBody: '正在连接 Orca 会话…',
+          initialBody: '正在连接…',
           footer: `${adapter.displayName} · ${params.bot.safetyMode}`,
           voiceTranscript: params.voiceTranscript,
           mergedCount: params.mergedCount,

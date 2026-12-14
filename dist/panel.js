@@ -2450,7 +2450,7 @@ var PLUGIN_API_DOC_MD = `# \u63D2\u4EF6\u5F00\u53D1\u63A5\u53E3\u6587\u6863
 
 ### \u5BA1\u6279\u5361\u9690\u85CF\u5DE5\u4F5C\u76EE\u5F55\uFF08\`approval-card-privacy\`\uFF09
 
-- \u9ED8\u8BA4\u9690\u85CF\u5BA1\u6279\u5361\u91CC\u7684\u5DE5\u4F5C\u533A\u3001\u8DEF\u5F84\u548C\u6A21\u578B\uFF0C\u53EA\u4FDD\u7559 Agent \u540D\u79F0\u3002
+- \u9ED8\u8BA4\u9690\u85CF\u5DE5\u4F5C\u533A\u3001\u8DEF\u5F84\u548C\u6A21\u578B\uFF0C\u5BA1\u6279\u5361\u76F4\u63A5\u4ECE\u4EFB\u52A1\u6B63\u6587\u5F00\u59CB\u3002
 - \u540C\u65F6\u4F5C\u7528\u4E8E\u5F85\u5BA1\u6279\u3001\u5DF2\u6279\u51C6\u548C\u5DF2\u62D2\u7EDD\u5361\u7247\u3002
 - \u53EA\u6539\u53D8\u5C55\u793A\uFF0C\u4E0D\u6539\u53D8\u771F\u5B9E\u6267\u884C\u76EE\u5F55\u3001\u6743\u9650\u6216\u4EFB\u52A1\u53C2\u6570\u3002
 
@@ -2672,7 +2672,7 @@ Four official plugins are available. All are disabled by default and cannot be u
 
 ### Approval Card Privacy (\`approval-card-privacy\`)
 
-- Hides workspace, local path, and model by default while keeping the Agent name.
+- With workspace details hidden, the approval card starts with the task.
 - Applies to pending, approved, and rejected cards.
 - Presentation only; execution directory, permissions, and task parameters do not change.
 

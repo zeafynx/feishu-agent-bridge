@@ -34,7 +34,7 @@
 
 控制确认卡是否显示本地工作区、工作目录和模型信息。
 
-- 默认配置 `showWorkingDirectory: false`，卡片只显示 Agent 名称。
+- 默认配置 `showWorkingDirectory: false`，卡片直接从任务正文开始。
 - 同时影响待审批卡以及批准、拒绝后的卡片展示。
 - 只改变展示内容，不改变实际工作目录、审批权限、任务内容或执行参数。
 - 适合群聊、截图或转发场景，避免暴露本机路径。
@@ -285,7 +285,7 @@ beforeMessageParse（原始事件；早于用户解析器）
 
 返回：`{ agentName?, workspaceName?, cwd?, showWorkspace?, card? } | void`。
 
-- `showWorkspace: false` 隐藏默认卡片中的工作区、目录和模型，只保留 Agent 名称。
+- `showWorkspace: false` 隐藏默认卡片中的工作区、目录和模型。
 - 修改 `cwd` 等字段只改变卡片展示，不改变 Agent 的真实执行参数。
 - `card` 必须是完整确认卡，并自行保留有效的批准/拒绝 action、`token` 和 `botId`；遗漏会导致无法审批。
 - 多个插件返回 `card` 时，后运行者覆盖前一个结果。
