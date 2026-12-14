@@ -36,6 +36,7 @@ interface OrcaReadEntry {
 interface OrcaReadResult {
   orcaSessionId?: string
   kind?: 'chat' | 'terminal'
+  agent?: string
   entries?: OrcaReadEntry[]
   state?: 'working' | 'blocked' | 'waiting' | 'done' | string
 }
@@ -566,7 +567,8 @@ async function inspectSession(
   orcaBin: string,
   orcaSessionId: string,
   signal: AbortSignal,
-  environment = 'local'
+  environment = 'local',
+  limit = 50
 ): Promise<{ show: OrcaShowResult | null; read: OrcaReadResult | null }> {
   const envName = environment.trim() || 'local'
   const fullId = orcaSessionId.startsWith('orca_session_id:')
@@ -581,7 +583,7 @@ async function inspectSession(
     ),
     runOrcaJson<OrcaReadResult>(
       orcaBin,
-      ['agent', 'read', fullId, '--limit', '50', '--environment', envName],
+      ['agent', 'read', fullId, '--limit', String(limit), '--environment', envName],
       signal
     )
   ])
@@ -770,9 +772,15 @@ export async function runViaOrcaWorkspaceSession(params: {
     : undefined
   let resolvedAgentForPoll = effectiveAgentId
   let mailSubject: string | undefined
+  let closedChat = false
+  let sendRequestId: string | undefined
   let terminalBaseline: OrcaReadEntry[] = []
   let baselineUpdatedAt = 0
   let baselineLastMsg = ''
+  const failedTurn = (error: string, text = '') => ({
+    handledByOrca: true, resolvedAgentId: resolvedAgentForPoll, resolvedCwd: wt.resolvedPath,
+    result: { ok: false, text, error }
+  })
   if (activeBinding) {
     const check = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName)
     const places = check.show?.places ?? []
@@ -786,14 +794,23 @@ export async function runViaOrcaWorkspaceSession(params: {
           (!params.agentId.trim() || p.agent === params.agentId.trim()) &&
           (!p.worktreeId || !wt.id || p.worktreeId === wt.id)
       )
-    if (!place || (!check.read && place.kind !== 'terminal')) return { handledByOrca: true, resolvedAgentId: effectiveAgentId, resolvedCwd: wt.resolvedPath, result: { ok: false, text: '',
-      error: 'Bound Orca session unavailable in this workspace. Select another session or send /new.' } }
-    if (place.state !== 'done' || check.read?.state === 'working') return { handledByOrca: true, resolvedAgentId: effectiveAgentId, resolvedCwd: wt.resolvedPath,
-      result: { ok: false, text: '', error: 'Orca session is busy or waiting for input.' } }
-    if (place.agent) resolvedAgentForPoll = place.agent
+    // A closed chat still has an address and readable history. Only a successful
+    // lookup with zero places is evidence of a closed window.
+    closedChat = activeBinding.orcaSurface === 'chat' && check.show?.kind === 'chat' &&
+      check.show.places?.length === 0 && check.read?.kind === 'chat' &&
+      normalizeUuid(check.show.orcaSessionId ?? '') === activeBinding.orcaSessionId &&
+      normalizeUuid(check.read.orcaSessionId ?? '') === activeBinding.orcaSessionId &&
+      (!params.agentId || params.agentId === check.read.agent)
+    if ((!place && !closedChat) || (!check.read && place?.kind !== 'terminal')) {
+      return failedTurn('Bound Orca session unavailable in this workspace. Select another session or send /new.')
+    }
+    if ((place ? place.state : check.read?.state) !== 'done' || check.read?.state === 'working') {
+      return failedTurn('Orca session is busy or waiting for input.')
+    }
+    resolvedAgentForPoll = place?.agent || check.read?.agent || effectiveAgentId
     terminalBaseline = check.read?.entries ?? []
-    baselineUpdatedAt = place.updatedAt ?? 0
-    baselineLastMsg = place.lastAssistantMessage?.trim() ?? ''
+    baselineUpdatedAt = place?.updatedAt ?? 0
+    baselineLastMsg = place?.lastAssistantMessage?.trim() ?? ''
   }
 
   if (!activeBinding) {
@@ -902,16 +919,12 @@ export async function runViaOrcaWorkspaceSession(params: {
     }
     await params.onBinding(activeBinding)
   } else {
-    // Follow-up turn into the existing Orca session:
-    // 1. Do NOT re-inject systemPrompt (already sent on session creation / context).
-    // 2. Tell the agent explicitly that this mail came via an ephemeral Feishu relay terminal
-    //    so it answers directly in chat instead of calling `orca orchestration reply`.
+    // Reuse the existing binding. A manually selected chat gets the role on its first turn.
     const contextPrefix =
       params.injectSystemPrompt && params.systemPrompt?.trim()
         ? `${params.systemPrompt.trim()}\n\n`
         : ''
     const body = `${readOnlyPrefix}${contextPrefix}${params.userPrompt}\n\n${FEISHU_RULES}`
-    // Send only agent mail: raw PTY input could reach a shell if the agent exits.
     const subject = `Feishu ${randomUUID()}`
     if (activeBinding.orcaSurface === 'chat') mailSubject = subject
     try {
@@ -919,10 +932,23 @@ export async function runViaOrcaWorkspaceSession(params: {
         activeBinding.orcaSurface === 'terminal' && activeBinding.orcaHandle?.startsWith('term_')
           ? activeBinding.orcaHandle
           : `orca_session_id:${activeBinding.orcaSessionId}`
-      await deliverChatMail(orcaBin, wt.selector, targetAddress, subject,
-        body, params.signal, (args, signal) => runOrcaJson(orcaBin, args, signal), envName)
+      if (closedChat) {
+        const sent = await runOrcaJson<{
+          status: string
+          receipt?: { orcaSessionId: string; requestId: string }
+        }>(orcaBin, ['agent', 'send', targetAddress, `Subject: ${subject}\n\n${body}`, '--environment', envName], params.signal)
+        const receipt = sent.result?.receipt
+        if (!sent.ok || sent.result?.status !== 'accepted' || !receipt?.requestId ||
+            normalizeUuid(receipt.orcaSessionId ?? '') !== activeBinding.orcaSessionId) {
+          throw new Error(sent.error?.message || 'Orca did not confirm delivery to the bound chat.')
+        }
+        sendRequestId = receipt.requestId
+      } else {
+        await deliverChatMail(orcaBin, wt.selector, targetAddress, subject,
+          body, params.signal, (args, signal) => runOrcaJson(orcaBin, args, signal), envName)
+      }
     } catch (err) {
-      return { handledByOrca: true, resolvedAgentId: resolvedAgentForPoll, resolvedCwd: wt.resolvedPath, result: { ok: false, text: '', error: String(err) } }
+      return failedTurn(String(err))
     }
   }
 
@@ -935,10 +961,27 @@ export async function runViaOrcaWorkspaceSession(params: {
   const pollStart = Date.now()
 
   while (!params.signal.aborted) {
-    await sleep(650, params.signal)
+    let sendFinished = false
+    if (sendRequestId) {
+      const wait = await runOrcaJson<{
+        status: string; outcome?: string; turn?: string; reason?: string; message?: string
+      }>(orcaBin, ['agent', 'wait', sendRequestId, '--timeout', '1', '--environment', envName], params.signal)
+      if (params.signal.aborted) break
+      const verdict = wait.result
+      if (verdict?.status === 'done' && verdict.turn === 'shared') {
+        return failedTurn('Orca combined this message with another turn; see the original chat for the shared reply.')
+      }
+      sendFinished = wait.ok === true && verdict?.status === 'done' && verdict.outcome === 'success' && verdict.turn === 'own'
+      if (!sendFinished && !(wait.ok && verdict?.status === 'timed_out')) {
+        return failedTurn(wait.error?.message || verdict?.message ||
+          `Orca could not confirm this turn's reply (${verdict?.reason || verdict?.outcome || verdict?.status || 'unknown'}).`, lastStreamed)
+      }
+    } else {
+      await sleep(650, params.signal)
+    }
     if (params.signal.aborted) break
 
-    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName)
+    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, sendRequestId ? 100 : 50)
     const places = show?.places ?? []
     const place =
       places.find(
@@ -964,7 +1007,10 @@ export async function runViaOrcaWorkspaceSession(params: {
     const hasTranscript = read !== null
     const userIdx = entries.findIndex((e, i) => i >= start && e.kind === 'message' && e.role === 'user' &&
       (!mailSubject || e.text?.split('\n').includes(`Subject: ${mailSubject}`)))
-    if (hasTranscript && userIdx < 0 && params.existingBinding) continue
+    if (sendFinished && userIdx < 0) {
+      return failedTurn('Orca completed the message, but its reply could not be identified in the chat history.', lastStreamed)
+    }
+    if ((hasTranscript || sendRequestId) && userIdx < 0 && params.existingBinding) continue
     const later = entries.slice(userIdx >= 0 ? userIdx + 1 : start)
     const nextUser = later.findIndex(e => e.kind === 'message' && e.role === 'user')
     const afterUser = nextUser < 0 ? later : later.slice(0, nextUser)
@@ -1003,12 +1049,12 @@ export async function runViaOrcaWorkspaceSession(params: {
       })
     }
 
-    if (isWaiting) {
+    if (isWaiting && !sendFinished) {
       continue
     }
 
     const errEntry = afterUser.find((e) => e.kind === 'error' && typeof e.text === 'string')
-    const isSettled =
+    const isSettled = sendRequestId ? sendFinished :
       placeState === 'done' && readState !== 'working' && (sawTurnActivity || Date.now() - pollStart > 5000)
 
     if (errEntry && placeState !== 'working' && readState !== 'working') {
@@ -1028,7 +1074,7 @@ export async function runViaOrcaWorkspaceSession(params: {
 
     const fallbackMsg = place?.lastAssistantMessage?.trim() ?? ''
     const hasNewFallbackMsg =
-      fallbackMsg.length > 0 &&
+      !sendRequestId && fallbackMsg.length > 0 &&
       (!params.existingBinding ||
         (place?.updatedAt ?? 0) > baselineUpdatedAt ||
         fallbackMsg !== baselineLastMsg)
@@ -1048,6 +1094,7 @@ export async function runViaOrcaWorkspaceSession(params: {
           }
         }
       }
+      if (sendFinished) return failedTurn('The resumed Orca turn ended without a text reply.')
     }
   }
 

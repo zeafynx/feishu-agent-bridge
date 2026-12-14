@@ -134440,7 +134440,7 @@ async function resolveOrcaWorktreeSelector(orcaBin, workspaceId, cwd, signal, se
   return null;
 }
 __name(resolveOrcaWorktreeSelector, "resolveOrcaWorktreeSelector");
-async function inspectSession(orcaBin, orcaSessionId, signal, environment = "local") {
+async function inspectSession(orcaBin, orcaSessionId, signal, environment = "local", limit = 50) {
   const envName = environment.trim() || "local";
   const fullId = orcaSessionId.startsWith("orca_session_id:") ? orcaSessionId : `orca_session_id:${orcaSessionId}`;
   const [showEnv, readEnv] = await Promise.all([
@@ -134451,7 +134451,7 @@ async function inspectSession(orcaBin, orcaSessionId, signal, environment = "loc
     ),
     runOrcaJson(
       orcaBin,
-      ["agent", "read", fullId, "--limit", "50", "--environment", envName],
+      ["agent", "read", fullId, "--limit", String(limit), "--environment", envName],
       signal
     )
   ]);
@@ -134578,9 +134578,17 @@ async function runViaOrcaWorkspaceSession(params) {
   } : void 0;
   let resolvedAgentForPoll = effectiveAgentId;
   let mailSubject;
+  let closedChat = false;
+  let sendRequestId;
   let terminalBaseline = [];
   let baselineUpdatedAt = 0;
   let baselineLastMsg = "";
+  const failedTurn = /* @__PURE__ */ __name((error, text = "") => ({
+    handledByOrca: true,
+    resolvedAgentId: resolvedAgentForPoll,
+    resolvedCwd: wt.resolvedPath,
+    result: { ok: false, text, error }
+  }), "failedTurn");
   if (activeBinding) {
     const check = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName);
     const places = check.show?.places ?? [];
@@ -134589,21 +134597,17 @@ async function runViaOrcaWorkspaceSession(params) {
     ) ?? places.find(
       (p) => p.kind === activeBinding.orcaSurface && (!params.agentId.trim() || p.agent === params.agentId.trim()) && (!p.worktreeId || !wt.id || p.worktreeId === wt.id)
     );
-    if (!place || !check.read && place.kind !== "terminal") return { handledByOrca: true, resolvedAgentId: effectiveAgentId, resolvedCwd: wt.resolvedPath, result: {
-      ok: false,
-      text: "",
-      error: "Bound Orca session unavailable in this workspace. Select another session or send /new."
-    } };
-    if (place.state !== "done" || check.read?.state === "working") return {
-      handledByOrca: true,
-      resolvedAgentId: effectiveAgentId,
-      resolvedCwd: wt.resolvedPath,
-      result: { ok: false, text: "", error: "Orca session is busy or waiting for input." }
-    };
-    if (place.agent) resolvedAgentForPoll = place.agent;
+    closedChat = activeBinding.orcaSurface === "chat" && check.show?.kind === "chat" && check.show.places?.length === 0 && check.read?.kind === "chat" && normalizeUuid(check.show.orcaSessionId ?? "") === activeBinding.orcaSessionId && normalizeUuid(check.read.orcaSessionId ?? "") === activeBinding.orcaSessionId && (!params.agentId || params.agentId === check.read.agent);
+    if (!place && !closedChat || !check.read && place?.kind !== "terminal") {
+      return failedTurn("Bound Orca session unavailable in this workspace. Select another session or send /new.");
+    }
+    if ((place ? place.state : check.read?.state) !== "done" || check.read?.state === "working") {
+      return failedTurn("Orca session is busy or waiting for input.");
+    }
+    resolvedAgentForPoll = place?.agent || check.read?.agent || effectiveAgentId;
     terminalBaseline = check.read?.entries ?? [];
-    baselineUpdatedAt = place.updatedAt ?? 0;
-    baselineLastMsg = place.lastAssistantMessage?.trim() ?? "";
+    baselineUpdatedAt = place?.updatedAt ?? 0;
+    baselineLastMsg = place?.lastAssistantMessage?.trim() ?? "";
   }
   if (!activeBinding) {
     const firstTurnParts = [];
@@ -134710,18 +134714,29 @@ ${FEISHU_RULES}`;
     if (activeBinding.orcaSurface === "chat") mailSubject = subject;
     try {
       const targetAddress = activeBinding.orcaSurface === "terminal" && activeBinding.orcaHandle?.startsWith("term_") ? activeBinding.orcaHandle : `orca_session_id:${activeBinding.orcaSessionId}`;
-      await deliverChatMail(
-        orcaBin,
-        wt.selector,
-        targetAddress,
-        subject,
-        body,
-        params.signal,
-        (args, signal) => runOrcaJson(orcaBin, args, signal),
-        envName
-      );
+      if (closedChat) {
+        const sent = await runOrcaJson(orcaBin, ["agent", "send", targetAddress, `Subject: ${subject}
+
+${body}`, "--environment", envName], params.signal);
+        const receipt = sent.result?.receipt;
+        if (!sent.ok || sent.result?.status !== "accepted" || !receipt?.requestId || normalizeUuid(receipt.orcaSessionId ?? "") !== activeBinding.orcaSessionId) {
+          throw new Error(sent.error?.message || "Orca did not confirm delivery to the bound chat.");
+        }
+        sendRequestId = receipt.requestId;
+      } else {
+        await deliverChatMail(
+          orcaBin,
+          wt.selector,
+          targetAddress,
+          subject,
+          body,
+          params.signal,
+          (args, signal) => runOrcaJson(orcaBin, args, signal),
+          envName
+        );
+      }
     } catch (err) {
-      return { handledByOrca: true, resolvedAgentId: resolvedAgentForPoll, resolvedCwd: wt.resolvedPath, result: { ok: false, text: "", error: String(err) } };
+      return failedTurn(String(err));
     }
   }
   let lastStreamKey = "";
@@ -134731,9 +134746,23 @@ ${FEISHU_RULES}`;
   let sawTurnActivity = false;
   const pollStart = Date.now();
   while (!params.signal.aborted) {
-    await sleep(650, params.signal);
+    let sendFinished = false;
+    if (sendRequestId) {
+      const wait = await runOrcaJson(orcaBin, ["agent", "wait", sendRequestId, "--timeout", "1", "--environment", envName], params.signal);
+      if (params.signal.aborted) break;
+      const verdict = wait.result;
+      if (verdict?.status === "done" && verdict.turn === "shared") {
+        return failedTurn("Orca combined this message with another turn; see the original chat for the shared reply.");
+      }
+      sendFinished = wait.ok === true && verdict?.status === "done" && verdict.outcome === "success" && verdict.turn === "own";
+      if (!sendFinished && !(wait.ok && verdict?.status === "timed_out")) {
+        return failedTurn(wait.error?.message || verdict?.message || `Orca could not confirm this turn's reply (${verdict?.reason || verdict?.outcome || verdict?.status || "unknown"}).`, lastStreamed);
+      }
+    } else {
+      await sleep(650, params.signal);
+    }
     if (params.signal.aborted) break;
-    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName);
+    const { show, read } = await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, sendRequestId ? 100 : 50);
     const places = show?.places ?? [];
     const place = places.find(
       (p) => p.orcaSessionId && normalizeUuid(p.orcaSessionId) === activeBinding.orcaSessionId
@@ -134751,7 +134780,10 @@ ${FEISHU_RULES}`;
     }
     const hasTranscript = read !== null;
     const userIdx = entries.findIndex((e, i) => i >= start && e.kind === "message" && e.role === "user" && (!mailSubject || e.text?.split("\n").includes(`Subject: ${mailSubject}`)));
-    if (hasTranscript && userIdx < 0 && params.existingBinding) continue;
+    if (sendFinished && userIdx < 0) {
+      return failedTurn("Orca completed the message, but its reply could not be identified in the chat history.", lastStreamed);
+    }
+    if ((hasTranscript || sendRequestId) && userIdx < 0 && params.existingBinding) continue;
     const later = entries.slice(userIdx >= 0 ? userIdx + 1 : start);
     const nextUser = later.findIndex((e) => e.kind === "message" && e.role === "user");
     const afterUser = nextUser < 0 ? later : later.slice(0, nextUser);
@@ -134775,11 +134807,11 @@ ${FEISHU_RULES}`;
         waitingForInput: isWaiting
       });
     }
-    if (isWaiting) {
+    if (isWaiting && !sendFinished) {
       continue;
     }
     const errEntry = afterUser.find((e) => e.kind === "error" && typeof e.text === "string");
-    const isSettled = placeState === "done" && readState !== "working" && (sawTurnActivity || Date.now() - pollStart > 5e3);
+    const isSettled = sendRequestId ? sendFinished : placeState === "done" && readState !== "working" && (sawTurnActivity || Date.now() - pollStart > 5e3);
     if (errEntry && placeState !== "working" && readState !== "working") {
       return {
         handledByOrca: true,
@@ -134795,7 +134827,7 @@ ${FEISHU_RULES}`;
       };
     }
     const fallbackMsg = place?.lastAssistantMessage?.trim() ?? "";
-    const hasNewFallbackMsg = fallbackMsg.length > 0 && (!params.existingBinding || (place?.updatedAt ?? 0) > baselineUpdatedAt || fallbackMsg !== baselineLastMsg);
+    const hasNewFallbackMsg = !sendRequestId && fallbackMsg.length > 0 && (!params.existingBinding || (place?.updatedAt ?? 0) > baselineUpdatedAt || fallbackMsg !== baselineLastMsg);
     if (isSettled && (assistantText.length > 0 || userIdx >= 0 || !hasTranscript && hasNewFallbackMsg)) {
       const finalReply = assistantText || (hasNewFallbackMsg ? fallbackMsg : "");
       if (finalReply) {
@@ -134811,6 +134843,7 @@ ${FEISHU_RULES}`;
           }
         };
       }
+      if (sendFinished) return failedTurn("The resumed Orca turn ended without a text reply.");
     }
   }
   return {

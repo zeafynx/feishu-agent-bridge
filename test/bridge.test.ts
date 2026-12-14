@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,6 +29,7 @@ import { buildAugmentedEnv, spawnCli } from '../src/worker/agents/cliRunner.ts'
 import {
   resolveLinuxOrcaCliPath,
   resolveOrcaBinary,
+  runViaOrcaWorkspaceSession,
   resolveWindowsOrcaCliPath
 } from '../src/worker/agents/orcaSessionRunner.ts'
 import { extractAiFollowUps } from '../src/worker/feishu/followUp.ts'
@@ -912,6 +914,79 @@ describe('SessionStore', () => {
     await store.clear('bot-1', key)
     assert.equal(store.get('bot-1', key), undefined)
   })
+})
+
+describe('Closed bound Orca chats', () => {
+  for (const scenario of ['closed', 'busy', 'lookup failed', 'send refused'] as const) {
+    it(`handles a bound chat when ${scenario}`, async (t) => {
+      const id = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
+      const address = `orca_session_id:${id}`
+      const previousCli = process.env.ORCA_CLI_COMMAND
+      process.env.ORCA_CLI_COMMAND = process.execPath
+      t.after(() => {
+        if (previousCli) process.env.ORCA_CLI_COMMAND = previousCli
+        else delete process.env.ORCA_CLI_COMMAND
+      })
+      const spawn = childProcess.spawn.bind(childProcess)
+      const sent: string[] = []
+      let waits = 0
+      t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
+        const command = args.slice(0, 2).join(' ')
+        let result: unknown
+        let error: string | undefined
+        assert.equal(args[args.indexOf('--environment') + 1], 'test-host')
+        switch (command) {
+          case 'worktree list':
+          case 'worktree ps':
+            result = { worktrees: [] }
+            break
+          case 'agent show':
+            assert.equal(args[2], address)
+            result = { orcaSessionId: id, kind: 'chat', places: [] }
+            if (scenario === 'lookup failed') error = 'Host unavailable'
+            break
+          case 'agent read':
+            assert.equal(args[2], address)
+            result = { orcaSessionId: id, kind: 'chat', agent: 'codex',
+              state: scenario === 'busy' ? 'working' : 'done',
+              entries: [
+                { kind: 'message', role: 'assistant', text: 'Old answer' },
+                ...(sent.length && waits > 1 ? [
+                  { kind: 'message', role: 'user', text: sent[0] },
+                  { kind: 'message', role: 'assistant', text: 'Answer from the original chat' }
+                ] : [])
+              ] }
+            break
+          case 'agent send':
+            assert.equal(args[2], address)
+            assert.match(args[3]!, /Follow up here/)
+            sent.push(args[3]!)
+            result = { status: 'accepted', receipt: { orcaSessionId: id, requestId: 'request-1' } }
+            if (scenario === 'send refused') error = 'Conversation unavailable'
+            break
+          case 'agent wait':
+            assert.equal(args[2], 'request-1')
+            waits++
+            result = waits === 1 ? { status: 'timed_out' } : { status: 'done', outcome: 'success', turn: 'own' }
+            break
+          default: assert.fail(`Unexpected command: ${command}`)
+        }
+        const response = error ? { ok: false, error: { message: error } } : { ok: true, result }
+        return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(response)])
+      })
+      const run = await runViaOrcaWorkspaceSession({
+        agentId: 'codex', fallbackDefaultAgentId: 'codex', environment: 'test-host',
+        workspaceId: 'folder:bot', workspaceSelector: 'folder:bot',
+        existingBinding: { orcaSessionId: id, orcaHandle: address, orcaSurface: 'chat' },
+        userPrompt: 'Follow up here', safetyMode: 'confirm', signal: AbortSignal.timeout(8000),
+        onBinding: () => assert.fail('The original binding must be kept')
+      })
+      assert.equal(sent.length, scenario === 'busy' || scenario === 'lookup failed' ? 0 : 1)
+      assert.equal(waits, scenario === 'closed' ? 2 : 0)
+      assert.equal(run.result?.ok, scenario === 'closed')
+      if (scenario === 'closed') assert.equal(run.result?.text, 'Answer from the original chat')
+    })
+  }
 })
 
 describe('CLI runner timeout & AbortSignal cancellation', () => {
