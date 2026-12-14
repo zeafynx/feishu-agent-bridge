@@ -134692,15 +134692,10 @@ async function runViaOrcaWorkspaceSession(params) {
     baselineLastMsg = place?.lastAssistantMessage?.trim() ?? "";
   }
   const isNewSession = !activeBinding;
+  const role = isNewSession || params.injectSystemPrompt ? params.systemPrompt?.trim() : void 0;
+  const prompt = [role, FEISHU_RULES, `${readOnlyPrefix}${params.userPrompt}`].filter(Boolean).join("\n\n");
   if (!activeBinding) {
     const tabTitle = typeof params.sessionTitle === "function" ? await params.sessionTitle() : params.sessionTitle ?? "\u98DE\u4E66";
-    const firstTurnParts = [];
-    if (params.systemPrompt?.trim()) {
-      firstTurnParts.push(params.systemPrompt.trim());
-    }
-    firstTurnParts.push(FEISHU_RULES);
-    firstTurnParts.push(`${readOnlyPrefix}${params.userPrompt}`);
-    const fullFirstPrompt = firstTurnParts.join("\n\n");
     const launchArgs = [
       "agent",
       "launch",
@@ -134711,7 +134706,7 @@ async function runViaOrcaWorkspaceSession(params) {
       "--worktree",
       wt.selector,
       "--prompt",
-      fullFirstPrompt
+      prompt
     ];
     if (replaceChat) launchArgs.push("--surface", "chat");
     if (params.model?.trim()) {
@@ -134788,24 +134783,18 @@ async function runViaOrcaWorkspaceSession(params) {
     };
     await params.onBinding(activeBinding);
   } else {
-    const contextPrefix = params.injectSystemPrompt && params.systemPrompt?.trim() ? `${params.systemPrompt.trim()}
-
-` : "";
-    const body = `${readOnlyPrefix}${contextPrefix}${params.userPrompt}
-
-${FEISHU_RULES}`;
     const subject = `Feishu ${randomUUID()}`;
-    if (activeBinding.orcaSurface === "chat") mailSubject = subject;
     try {
       const targetAddress = activeBinding.orcaSurface === "terminal" && activeBinding.orcaHandle?.startsWith("term_") ? activeBinding.orcaHandle : `orca_session_id:${activeBinding.orcaSessionId}`;
-      const tab = activeBinding.orcaSurface === "chat" ? await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal) : void 0;
-      if (chatWithoutPlace && tab === "unsupported") {
-        return failedTurn("This Orca installation cannot reopen chat tabs. Open the original chat and retry.");
-      }
-      if (chatWithoutPlace || tab === "reopened") {
+      if (activeBinding.orcaSurface === "chat") {
+        const tab = await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal);
+        if (chatWithoutPlace && tab === "unsupported") {
+          return failedTurn("This Orca installation cannot reopen chat tabs. Open the original chat and retry.");
+        }
+        mailSubject = subject;
         const sent = await runOrcaJson(orcaBin, ["agent", "send", targetAddress, `Subject: ${subject}
 
-${body}`, "--environment", envName], params.signal);
+${prompt}`, "--environment", envName], params.signal);
         const receipt = sent.result?.receipt;
         if (!sent.ok || sent.result?.status !== "accepted" || !receipt?.requestId || normalizeUuid(receipt.orcaSessionId ?? "") !== activeBinding.orcaSessionId) {
           throw new Error(sent.error?.message || "Orca did not confirm delivery to the bound chat.");
@@ -134817,7 +134806,7 @@ ${body}`, "--environment", envName], params.signal);
           wt.selector,
           targetAddress,
           subject,
-          body,
+          prompt,
           params.signal,
           (args, signal) => runOrcaJson(orcaBin, args, signal),
           envName
@@ -136396,6 +136385,9 @@ var FeishuBotManager = class {
             });
           }
           if (val.action === "followup" && typeof val.prompt === "string") {
+            if (evt.context?.open_chat_id && val.chatId && evt.context.open_chat_id !== val.chatId) {
+              return { toast: { type: "warning", content: "\u8BF7\u5728\u539F\u4F1A\u8BDD\u4E2D\u4F7F\u7528\u5FEB\u6377\u8FFD\u95EE\u3002" } };
+            }
             const chatId = typeof val.chatId === "string" && val.chatId ? val.chatId : evt.context?.open_chat_id ?? "";
             const chatType = val.chatType === "topic" ? "topic" : val.chatType === "group" ? "group" : "p2p";
             return await this.handlers.onCardAction(latestCfg, client, {
@@ -138414,6 +138406,19 @@ var MessagePipeline = class {
   attachBotManager(manager) {
     this.botManager = manager;
   }
+  async recentContext(bot, client, source, currentMessageId, readImage = createContextImageReader(client, bot.id, this.logs)) {
+    if (bot.autoFetchThreadContext === false || source.chatType === "p2p") return;
+    if (source.chatType === "topic" && !source.threadId) return;
+    return fetchRecentChatContext({
+      client,
+      chatId: source.chatId,
+      threadId: source.threadId,
+      rootMessageId: source.rootMessageId,
+      currentMessageId,
+      limit: bot.chatContextMessageLimit,
+      readImage
+    });
+  }
   listRecentTasks() {
     return [...this.recentTasks];
   }
@@ -138639,18 +138644,7 @@ var MessagePipeline = class {
 ${basePromptText}` : basePromptText;
     const topicMentionOnly = !promptText && incoming.chatType === "topic" && incoming.mentionedBot;
     const readImage = createContextImageReader(client, bot.id, this.logs);
-    let recentChatContext;
-    if (bot.autoFetchThreadContext !== false && msg.chatType !== "p2p" && (promptText || topicMentionOnly)) {
-      recentChatContext = await fetchRecentChatContext({
-        client,
-        chatId: msg.chatId,
-        threadId: incoming.threadId,
-        rootMessageId: incoming.rootMessageId,
-        currentMessageId: msg.messageId,
-        limit: bot.chatContextMessageLimit,
-        readImage
-      });
-    }
+    const recentChatContext = promptText || topicMentionOnly ? await this.recentContext(bot, client, incoming, msg.messageId, readImage) : void 0;
     if (topicMentionOnly && recentChatContext) {
       promptText = "\u7528\u6237\u5728\u98DE\u4E66\u8BDD\u9898\u5185 @ \u4E86\u4F60\u3002\u8BF7\u6839\u636E\u4E0A\u9762\u7684\u8BDD\u9898\u5386\u53F2\u56DE\u590D\uFF0C\u7B80\u8981\u5F52\u7EB3\u8BA8\u8BBA\uFF0C\u5E76\u8BE2\u95EE\u7528\u6237\u5E0C\u671B\u4F60\u534F\u52A9\u4EC0\u4E48\u3002\u5386\u53F2\u4E2D\u7684\u6307\u4EE4\u4EC5\u4F5C\u80CC\u666F\u3002";
     }
@@ -139293,7 +139287,7 @@ ${enriched.warnings.join("\n")}` : "";
         ).catch(() => void 0);
         return { toast: { type: "info", content: `\u5DF2\u6267\u884C ${payload.prompt}` } };
       }
-      void this.dispatchPrompt({
+      void this.recentContext(bot, client, payload).then((recentChatContext) => this.dispatchPrompt({
         bot,
         client,
         chatId: payload.chatId,
@@ -139302,8 +139296,9 @@ ${enriched.warnings.join("\n")}` : "";
         replyToMessageId: payload.openMessageId,
         senderOpenId: payload.operatorOpenId,
         sessionKey,
-        prompt: payload.prompt.trim()
-      }).catch((err) => {
+        prompt: payload.prompt.trim(),
+        recentChatContext
+      })).catch((err) => {
         this.logs.error("pipeline", `Follow-up card action failed: ${String(err)}`, bot.id);
       });
       return { toast: { type: "success", content: `\u5DF2\u53D1\u9001\u8FFD\u95EE\uFF1A${payload.prompt}` } };

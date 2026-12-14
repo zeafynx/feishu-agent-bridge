@@ -303,6 +303,9 @@ export class FeishuBotManager {
           }
 
           if (val.action === 'followup' && typeof val.prompt === 'string') {
+            if (evt.context?.open_chat_id && val.chatId && evt.context.open_chat_id !== val.chatId) {
+              return { toast: { type: 'warning', content: '请在原会话中使用快捷追问。' } }
+            }
             const chatId =
               typeof val.chatId === 'string' && val.chatId
                 ? val.chatId

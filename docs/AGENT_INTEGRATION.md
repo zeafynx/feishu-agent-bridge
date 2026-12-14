@@ -22,7 +22,8 @@ Why this matters:
 | Status bar keep-alive & alerts | `orca.host.call('statusBar.update')` & `orca.host.call('notifications.show')` | Keeps the worker alive while enabled and sends desktop notifications on errors. |
 | List available Orca agents | `orca agent installed --environment local --json` | Returns exact agents enabled in Orca (`claude`, `claude-agent-teams`, `codex`, `pi`, `antigravity`, etc.) and the user's default agent. |
 | Start first turn in workspace | `orca agent launch --environment local --agent <id> --worktree <selector> --prompt <text> --json` + `orca chat rename` | `<selector>` comes from the bound workspace's `address.worktree` (or `id:<worktreeId>` / `folder:<id>`), never from the active directory. Opens a Chat/Terminal titled `飞书 · <Bot Name>`. |
-| Deliver follow-up turns | `orca terminal create` → `orca orchestration send --to orca_session_id:<id>` | On macOS/Linux the bridge creates a short-lived sender terminal in the same workspace, checks its delivery receipt, and closes only that terminal. No borrowed `--from` identity. Follow-ups never type Feishu messages directly into a PTY. |
+| Continue a chat | `orca agent send` → `orca agent wait` | Each turn appears as a regular user message with its own history and quote. The bridge matches the receipt to the bound session and reads the reply for that turn. |
+| Continue a terminal session | `orca terminal create` → `orca orchestration send` | The bridge sends mail through a temporary relay terminal in the same workspace and closes the relay after delivery. |
 | Stream & read assistant replies | `orca agent show` + `orca agent read orca_session_id:<id> --environment local --json` | Polls structured conversation entries (`user` / `assistant` / `error`) and streams updates back to Feishu cards. |
 
 ---
@@ -72,7 +73,7 @@ All bridge-injected content is wrapped this way (`BOT_ROLE_AND_RULES`, `BUSINESS
 
 Context is layered instead of repeated:
 
-1. **Once per Orca binding**: `SessionRecord.contextSynced` tracks whether the bot's `systemPrompt` and optional `contextDir` pointer have been delivered. A new binding, a manually selected Orca Chat, `/new`, or a changed System Prompt/contextDir resets it; the next turn injects the block once. Every later turn sends only the user message + the compact Feishu line.
+1. The bridge sends the bot's `systemPrompt` and optional `contextDir` pointer **once per Orca binding**. A new binding or changed settings reset `SessionRecord.contextSynced`. When recent context is enabled, each group or topic turn, including a card follow-up, fetches fresh history independently of this flag. The prompt places that history and any direct quote before the user's question.
 2. **Large business context**: set `contextDir`. The injected block is only a pointer: read `AGENTS.md` / `CLAUDE.md` / `.feishu-rules.md` in that directory and follow it, reading only what the task needs. The bridge never pastes the directory contents.
 3. **Workspace conventions**: the Orca agent already reads the workspace's own `AGENTS.md`/`CLAUDE.md`; `contextDir` is for context that lives outside the workspace or is shared by several workspaces.
 

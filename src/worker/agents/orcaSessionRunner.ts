@@ -831,20 +831,16 @@ export async function runViaOrcaWorkspaceSession(params: {
     baselineLastMsg = place?.lastAssistantMessage?.trim() ?? ''
   }
 
+  // Send the complete current prompt (history, direct quote and question) on
+  // every turn. Only the bot's role and project instructions are per binding.
   const isNewSession = !activeBinding
+  const role = isNewSession || params.injectSystemPrompt ? params.systemPrompt?.trim() : undefined
+  const prompt = [role, FEISHU_RULES, `${readOnlyPrefix}${params.userPrompt}`].filter(Boolean).join('\n\n')
   if (!activeBinding) {
     // Resolve the group name only on launch, including replacement chats.
     const tabTitle = typeof params.sessionTitle === 'function'
       ? await params.sessionTitle()
       : params.sessionTitle ?? '飞书'
-    const firstTurnParts: string[] = []
-    if (params.systemPrompt?.trim()) {
-      firstTurnParts.push(params.systemPrompt.trim())
-    }
-    firstTurnParts.push(FEISHU_RULES)
-    firstTurnParts.push(`${readOnlyPrefix}${params.userPrompt}`)
-    const fullFirstPrompt = firstTurnParts.join('\n\n')
-
     const launchArgs = [
       'agent',
       'launch',
@@ -855,7 +851,7 @@ export async function runViaOrcaWorkspaceSession(params: {
       '--worktree',
       wt.selector,
       '--prompt',
-      fullFirstPrompt
+      prompt
     ]
     if (replaceChat) launchArgs.push('--surface', 'chat')
     if (params.model?.trim()) {
@@ -941,30 +937,24 @@ export async function runViaOrcaWorkspaceSession(params: {
     }
     await params.onBinding(activeBinding)
   } else {
-    // Reuse the existing binding. A manually selected chat gets the role on its first turn.
-    const contextPrefix =
-      params.injectSystemPrompt && params.systemPrompt?.trim()
-        ? `${params.systemPrompt.trim()}\n\n`
-        : ''
-    const body = `${readOnlyPrefix}${contextPrefix}${params.userPrompt}\n\n${FEISHU_RULES}`
     const subject = `Feishu ${randomUUID()}`
-    if (activeBinding.orcaSurface === 'chat') mailSubject = subject
     try {
       const targetAddress =
         activeBinding.orcaSurface === 'terminal' && activeBinding.orcaHandle?.startsWith('term_')
           ? activeBinding.orcaHandle
           : `orca_session_id:${activeBinding.orcaSessionId}`
-      const tab = activeBinding.orcaSurface === 'chat'
-        ? await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal)
-        : undefined
-      if (chatWithoutPlace && tab === 'unsupported') {
-        return failedTurn('This Orca installation cannot reopen chat tabs. Open the original chat and retry.')
-      }
-      if (chatWithoutPlace || tab === 'reopened') {
+      if (activeBinding.orcaSurface === 'chat') {
+        const tab = await reopenMissingChatTab(orcaBin, envName, targetAddress, wt.id, params.signal)
+        if (chatWithoutPlace && tab === 'unsupported') {
+          return failedTurn('This Orca installation cannot reopen chat tabs. Open the original chat and retry.')
+        }
+        // Direct chat turns show the full prompt in Orca. Orchestration mail
+        // folds the body into a relay entry and can replace long messages with a pointer.
+        mailSubject = subject
         const sent = await runOrcaJson<{
           status: string
           receipt?: { orcaSessionId: string; requestId: string }
-        }>(orcaBin, ['agent', 'send', targetAddress, `Subject: ${subject}\n\n${body}`, '--environment', envName], params.signal)
+        }>(orcaBin, ['agent', 'send', targetAddress, `Subject: ${subject}\n\n${prompt}`, '--environment', envName], params.signal)
         const receipt = sent.result?.receipt
         if (!sent.ok || sent.result?.status !== 'accepted' || !receipt?.requestId ||
             normalizeUuid(receipt.orcaSessionId ?? '') !== activeBinding.orcaSessionId) {
@@ -973,7 +963,7 @@ export async function runViaOrcaWorkspaceSession(params: {
         sendRequestId = receipt.requestId
       } else {
         await deliverChatMail(orcaBin, wt.selector, targetAddress, subject,
-          body, params.signal, (args, signal) => runOrcaJson(orcaBin, args, signal), envName)
+          prompt, params.signal, (args, signal) => runOrcaJson(orcaBin, args, signal), envName)
       }
     } catch (err) {
       return failedTurn(String(err))
