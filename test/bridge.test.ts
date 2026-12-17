@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { createRequire } from 'node:module'
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -672,6 +673,8 @@ describe('Feishu mention routing', () => {
       const confirm = JSON.parse(approval.data.content).elements.find((element: { tag: string }) => element.tag === 'action')
       await pipeline.handleCardAction(bot, client, { ...confirm.actions[0].value, operatorOpenId: 'ou_member' })
       await completed
+      const progress = JSON.parse(replies.at(-1)!.data.content)
+      assert.equal(progress.body.elements.find((el: { element_id?: string }) => el.element_id === 'main_md')?.content, '正在连接…')
       assert.equal(updates.at(-1)?.path.message_id, `om_reply_${replies.length}`)
       assert.match(updates.at(-1)?.data.content ?? '', /测试任务已完成/)
     }
@@ -5254,65 +5257,170 @@ describe('PR #19 adapted: chat replacement and tab reopen', () => {
     assert.equal(renames[0]![renames[0]!.indexOf('--name') + 1], '飞书 · 产品群')
   })
 
-  it('asks the user to reopen a closed chat before delivery and keeps its binding', { timeout: 10000 }, async (t) => {
-    const id = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
-    const address = `orca_session_id:${id}`
-    const workspaceId = 'folder:bot'
-    const root = await mkdtemp(path.join(os.tmpdir(), 'fab-chat-tab-'))
-    t.after(() => rm(root, { recursive: true, force: true }))
-    const cli = path.join(root, 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca')
-    await mkdir(path.dirname(cli), { recursive: true })
-    await writeFile(cli, '', { mode: 0o755 })
-    const previousCli = process.env.ORCA_CLI_COMMAND
-    process.env.ORCA_CLI_COMMAND = cli
-    t.after(() => {
-      if (previousCli) process.env.ORCA_CLI_COMMAND = previousCli
-      else delete process.env.ORCA_CLI_COMMAND
-    })
-    const spawn = childProcess.spawn.bind(childProcess)
-    const commands: string[] = []
-    t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
-      const command = args.slice(0, 2).join(' ')
-      commands.push(command)
-      let result: unknown
-      switch (command) {
-        case 'worktree list':
-        case 'worktree ps':
-          result = { worktrees: [] }
-          break
-        case 'agent show':
-          assert.equal(args[2], address)
-          result = { orcaSessionId: id, kind: 'chat', places: [] }
-          break
-        case 'agent read':
-          assert.equal(args[2], address)
-          result = { orcaSessionId: id, kind: 'chat', agent: 'codex', state: 'done', entries: [] }
-          break
-        default:
-          assert.fail(`Unexpected command: ${command} ${args.join(' ')}`)
+  for (const [scenario, expected] of [
+    ['closed', 'reopen and send'],
+    ['paired host', 'reopen and send'],
+    ['Linux CLI shim', 'reopen and send'],
+    ['tab already open', 'send only'],
+    ['busy', 'stop'],
+    ['wrong workspace', 'stop'],
+    ['mismatched history', 'stop'],
+    ['client unavailable', 'stop'],
+    ['unreadable tab', 'reopen failed'],
+    ['wrong tab', 'reopen failed'],
+    ['cancelled', 'stop']
+  ] as const) {
+    it(`handles background reopening of a bound chat (${scenario})`, { timeout: 10000 }, async (t) => {
+      const environment = scenario === 'paired host' ? 'test-host' : 'local'
+      const shouldReveal = expected === 'reopen and send' || expected === 'reopen failed'
+      const controller = new AbortController()
+      const id = '57b655c7-c738-47ba-9222-77b86ae8a6ee'
+      const address = `orca_session_id:${id}`
+      const workspaceId = 'folder:bot'
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fab-chat-tab-'))
+      t.after(() => rm(root, { recursive: true, force: true }))
+      const cli = path.join(root, 'bin', process.platform === 'win32' ? 'orca.exe' : 'orca-ide')
+      await mkdir(path.dirname(cli), { recursive: true })
+      await writeFile(cli, '', { mode: 0o755 })
+      const previousCli = process.env.ORCA_CLI_COMMAND
+      process.env.ORCA_CLI_COMMAND = cli
+      if (scenario === 'Linux CLI shim') {
+        const shim = path.join(root, 'config', 'linux-orca-cli-shim', path.basename(cli))
+        await mkdir(path.dirname(shim), { recursive: true })
+        await writeFile(shim, `#!/usr/bin/env bash\nexec '${cli}' "$@"\n`, { mode: 0o755 })
+        process.env.ORCA_CLI_COMMAND = shim
       }
-      const response = { ok: true, result }
-      return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(response)])
+      t.after(() => {
+        if (previousCli) process.env.ORCA_CLI_COMMAND = previousCli
+        else delete process.env.ORCA_CLI_COMMAND
+      })
+      const spawn = childProcess.spawn.bind(childProcess)
+      const currentId = '4d370b91-a176-4d8d-9ef1-6ddf75ed0cec' // after /clear
+      const sent: string[] = []
+      const reveals: unknown[] = []
+      const rpc = (method: string, params: unknown) => {
+        switch (method) {
+          case 'orchestration.partyLocation':
+            assert.deepEqual(params, { address })
+            return { location: {
+              kind: 'chat', sessionId: currentId,
+              worktreeId: scenario === 'wrong workspace' ? 'folder:other' : workspaceId
+            } }
+          case 'session.tabs.list':
+            assert.deepEqual(params, { worktree: `id:${workspaceId}` })
+            if (scenario === 'cancelled') controller.abort()
+            return { tabs: [
+              { type: 'agent-session', sessionId: 'foreground' },
+              ...(scenario === 'tab already open' ? [{ type: 'agent-session', sessionId: currentId }] : [])
+            ] }
+          case 'agentSession.reveal':
+            reveals.push(params)
+            return {
+              ok: true, workspaceId, readable: scenario !== 'unreadable tab',
+              sessionId: scenario === 'wrong tab' ? 'other' : currentId
+            }
+          default:
+            assert.fail(`Unexpected RPC: ${method}`)
+        }
+      }
+      // Use a fixture beside the fake CLI. Never contact the user's Orca installation.
+      const load = createRequire(import.meta.url)
+      async function stubModule(name: string, exports: object) {
+        const file = path.join(root, 'app.asar.unpacked', 'out', name)
+        await mkdir(path.dirname(file), { recursive: true })
+        await writeFile(file, '')
+        Object.assign(load(file), exports)
+      }
+      if (environment === 'local' && scenario !== 'client unavailable') {
+        await stubModule('cli/runtime/client.js', {
+          RuntimeClient: class {
+            call(method: string, params: unknown) { return { result: rpc(method, params) } }
+          }
+        })
+      } else if (environment !== 'local') {
+        await stubModule('cli/runtime/profile/metadata.js', { getDefaultUserDataPath: () => root })
+        await stubModule('cli/runtime/pairing/runtime-remote-pairing.js', {
+          resolveRemoteConnection: (_path: string, _code: null, host: string) => host
+        })
+        await stubModule('cli/runtime/connection/websocket-transport.js', { CLI_CLIENT_CAPABILITIES: [] })
+        await stubModule('shared/remote-runtime/requests/remote-runtime-request-socket.js', {
+          sendRemoteRuntimeRequestOnSocket(host: string, method: string, params: unknown, ...args: unknown[]) {
+            assert.equal(host, environment)
+            assert.ok((args.at(-1) as string[]).includes('agent-session.structured.v1'))
+            return { ok: true, result: rpc(method, params) }
+          }
+        })
+      }
+      t.mock.method(childProcess, 'spawn', (_file: string, args: string[]) => {
+        const command = args.slice(0, 2).join(' ')
+        assert.ok(!args.includes('--focus'))
+        assert.equal(args[args.indexOf('--environment') + 1], environment)
+        let result: unknown
+        switch (command) {
+          case 'worktree list':
+          case 'worktree ps':
+            result = { worktrees: [] }
+            break
+          case 'agent show':
+            assert.equal(args[2], address)
+            result = { orcaSessionId: id, kind: 'chat', places: [] }
+            break
+          case 'agent read':
+            assert.equal(args[2], address)
+            result = {
+              orcaSessionId: scenario === 'mismatched history' ? 'other' : id,
+              kind: 'chat', agent: 'codex', state: scenario === 'busy' ? 'working' : 'done',
+              entries: sent.length ? [
+                { kind: 'message', role: 'user', text: sent[0] },
+                { kind: 'message', role: 'assistant', text: 'Answer from the original chat' }
+              ] : []
+            }
+            break
+          case 'agent send':
+            sent.push(args[3]!)
+            assert.equal(args[2], address)
+            assert.equal(reveals.length, shouldReveal ? 1 : 0)
+            result = { status: 'accepted', receipt: { orcaSessionId: id, requestId: 'req' } }
+            break
+          case 'agent wait':
+            result = { status: 'done', outcome: 'success', turn: 'own' }
+            break
+          default:
+            assert.fail(`Unexpected command: ${command} ${args.join(' ')}`)
+        }
+        const response = { ok: true, result }
+        return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', JSON.stringify(response)])
+      })
+      const run = await runViaOrcaWorkspaceSession({
+        agentId: 'codex',
+        fallbackDefaultAgentId: 'codex',
+        environment,
+        workspaceId,
+        workspaceSelector: workspaceId,
+        existingBinding: { orcaSessionId: id, orcaHandle: address, orcaSurface: 'chat' },
+        userPrompt: '继续',
+        systemPrompt: '已同步',
+        safetyMode: 'confirm',
+        feishuTaskId: 'task-reopen',
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+        onBinding: () => assert.fail('The original binding must be kept')
+      })
+      assert.equal(run.handledByOrca, true)
+      const target = environment === 'local' ? { sessionId: currentId } : { sessionId: currentId, navigation: 'caller' }
+      assert.deepEqual(reveals, shouldReveal ? [target] : [])
+      if (expected === 'stop' || expected === 'reopen failed') {
+        assert.equal(run.result?.ok, false)
+        assert.equal(sent.length, 0)
+        if (scenario === 'cancelled') assert.equal(run.result?.aborted, true)
+        if (scenario === 'client unavailable') assert.match(run.result?.error ?? '', /打开原会话/)
+        return
+      }
+      assert.equal(run.result?.ok, true, run.result?.error)
+      assert.equal(run.result?.text, 'Answer from the original chat')
+      assert.equal(sent.length, 1)
+      assert.ok(sent[0]!.startsWith('[FEISHU_RUN_ID:task-reopen]'))
     })
-    const run = await runViaOrcaWorkspaceSession({
-      agentId: 'codex',
-      fallbackDefaultAgentId: 'codex',
-      environment: 'local',
-      workspaceId,
-      workspaceSelector: workspaceId,
-      existingBinding: { orcaSessionId: id, orcaHandle: address, orcaSurface: 'chat' },
-      userPrompt: '继续',
-      systemPrompt: '已同步',
-      safetyMode: 'confirm',
-      feishuTaskId: 'task-reopen',
-      signal: AbortSignal.timeout(8000),
-      onBinding: () => assert.fail('The original binding must be kept')
-    })
-    assert.equal(run.handledByOrca, true)
-    assert.equal(run.result?.ok, false)
-    assert.match(run.result?.error ?? '', /打开原会话，再重新发送消息/)
-    assert.deepEqual(commands.filter(command => command.startsWith('agent ')), ['agent show', 'agent read'])
-  })
+  }
 })
 
 describe('Group session cards', () => {

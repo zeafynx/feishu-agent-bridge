@@ -134154,6 +134154,83 @@ mv ${quote(file("pending"))} ${quote(file("receipt"))}
 }
 __name(deliverChatMail, "deliverChatMail");
 
+// src/worker/agents/orcaChatTab.ts
+import fsPromises from "node:fs/promises";
+import { createRequire } from "node:module";
+import nodePath from "node:path";
+var TIMEOUT_MS = 5e3;
+async function cliResources(binary) {
+  let launcher = await fsPromises.realpath(binary);
+  if (nodePath.basename(nodePath.dirname(launcher)) === "linux-orca-cli-shim") {
+    const shim = await fsPromises.readFile(launcher, "utf8");
+    const target = /^exec '([^'\r\n]+)' "\$@"$/m.exec(shim)?.[1];
+    if (!target || !nodePath.isAbsolute(target)) throw new Error("Unrecognized Orca CLI shim");
+    launcher = await fsPromises.realpath(target);
+  }
+  const bin = nodePath.dirname(launcher);
+  if (nodePath.basename(bin) !== "bin") throw new Error("Orca CLI resources unavailable");
+  return nodePath.dirname(bin);
+}
+__name(cliResources, "cliResources");
+async function tabRequests(binary, environment, signal) {
+  const resources = await cliResources(binary);
+  const load = createRequire(nodePath.join(resources, "app.asar.unpacked", "out", "cli", "runtime", "client.js"));
+  if (environment === "local") {
+    const { RuntimeClient } = load("./client.js");
+    const client = new RuntimeClient(void 0, TIMEOUT_MS, null, null);
+    return async (method, params) => (await client.call(method, params, { signal })).result;
+  }
+  const { getDefaultUserDataPath } = load("./profile/metadata.js");
+  const { resolveRemoteConnection } = load("./pairing/runtime-remote-pairing.js");
+  const { sendRemoteRuntimeRequestOnSocket } = load("../../shared/remote-runtime/requests/remote-runtime-request-socket.js");
+  const { CLI_CLIENT_CAPABILITIES } = load("./connection/websocket-transport.js");
+  const connection = await resolveRemoteConnection(getDefaultUserDataPath(), null, environment);
+  if (!connection) throw new Error("Orca environment unavailable.");
+  const capabilities = [
+    ...CLI_CLIENT_CAPABILITIES,
+    "agent-session.structured.v1",
+    "agent-session.structured.claude.v1",
+    "agent-session.structured.registered-agents.v1",
+    "agent-session.structured.pi-dialogs.v1"
+  ];
+  return async (method, params) => {
+    signal.throwIfAborted();
+    const response = await sendRemoteRuntimeRequestOnSocket(
+      connection,
+      method,
+      params,
+      TIMEOUT_MS,
+      void 0,
+      void 0,
+      signal,
+      capabilities
+    );
+    if (!response.ok) throw new Error("Orca tab request failed.");
+    return response.result;
+  };
+}
+__name(tabRequests, "tabRequests");
+async function reopenMissingChatTab(binary, environment, address, workspaceId, signal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]);
+  deadline.throwIfAborted();
+  const request = await tabRequests(binary, environment, deadline);
+  const { location } = await request("orchestration.partyLocation", { address });
+  if (location?.kind !== "chat" || !location.sessionId || location.worktreeId !== workspaceId.replace(/^id:/, "")) return false;
+  const { sessionId, worktreeId } = location;
+  const { tabs } = await request(
+    "session.tabs.list",
+    { worktree: `id:${worktreeId}` }
+  );
+  if (tabs.some((tab) => tab.type === "agent-session" && tab.sessionId === sessionId)) return true;
+  deadline.throwIfAborted();
+  const opened = await request(
+    "agentSession.reveal",
+    environment === "local" ? { sessionId } : { sessionId, navigation: "caller" }
+  );
+  return opened.ok === true && opened.readable === true && opened.sessionId === sessionId && opened.workspaceId === worktreeId;
+}
+__name(reopenMissingChatTab, "reopenMissingChatTab");
+
 // src/worker/agents/feishuTurn.ts
 var FeishuTurnStop = class extends Error {
   constructor(recalled) {
@@ -135031,7 +135108,7 @@ async function runViaOrcaWorkspaceSession(params) {
       handledByOrca: true,
       resolvedAgentId: resolvedAgentForPoll,
       resolvedCwd: wt.resolvedPath,
-      result: { ok: false, text, error }
+      result: { ok: false, text, error, ...params.signal.aborted ? { aborted: true } : {} }
     }), "failedTurn");
     const check = activeBinding ? await inspectSession(orcaBin, activeBinding.orcaSessionId, params.signal, envName, "before-send") : void 0;
     const replaceChat = activeBinding?.orcaSurface === "chat" && check?.missing === true;
@@ -135044,14 +135121,24 @@ async function runViaOrcaWorkspaceSession(params) {
         (p) => p.kind === activeBinding.orcaSurface && (!params.agentId.trim() || p.agent === params.agentId.trim()) && (!p.worktreeId || !wt.id || p.worktreeId === wt.id)
       );
       const chatWithoutPlace = activeBinding.orcaSurface === "chat" && check.show?.kind === "chat" && check.show.places?.length === 0 && check.read?.kind === "chat" && normalizeUuid(check.show.orcaSessionId ?? "") === activeBinding.orcaSessionId && normalizeUuid(check.read.orcaSessionId ?? "") === activeBinding.orcaSessionId && (!params.agentId || params.agentId === check.read.agent);
-      if (chatWithoutPlace) {
-        return failedTurn("\u539F Orca Chat \u6807\u7B7E\u9875\u5DF2\u5173\u95ED\u3002\u8BF7\u5728\u5BF9\u5E94\u7684 Orca \u4E2D\u6253\u5F00\u539F\u4F1A\u8BDD\uFF0C\u518D\u91CD\u65B0\u53D1\u9001\u6D88\u606F\u3002");
-      }
-      if (!place || !check.read && place.kind !== "terminal") {
+      if (!place && !chatWithoutPlace || !check.read && place?.kind !== "terminal") {
         return failedTurn("Bound Orca session unavailable in this workspace. Select another session or send /new.");
       }
-      if (place.state !== "done" || check.read?.state === "working") {
+      if ((place ? place.state : check.read?.state) !== "done" || check.read?.state === "working") {
         return failedTurn("Orca session is busy or waiting for input.");
+      }
+      if (chatWithoutPlace) {
+        const ready = wt.id && await reopenMissingChatTab(
+          orcaBin,
+          envName,
+          `orca_session_id:${activeBinding.orcaSessionId}`,
+          wt.id,
+          params.signal
+        ).catch(() => false);
+        if (params.signal.aborted) return failedTurn("Task cancelled.");
+        if (!ready) {
+          return failedTurn("\u65E0\u6CD5\u81EA\u52A8\u91CD\u5F00\u539F Orca Chat\u3002\u8BF7\u5728\u5BF9\u5E94\u7684 Orca \u4E2D\u6253\u5F00\u539F\u4F1A\u8BDD\uFF0C\u518D\u91CD\u65B0\u53D1\u9001\u6D88\u606F\u3002");
+        }
       }
       resolvedAgentForPoll = place?.agent || check.read?.agent || effectiveAgentId;
       terminalBaseline = check.read?.entries ?? [];
@@ -141068,7 +141155,7 @@ ${enriched.warnings.join("\n")}` : "";
           replyToMessageId: params.replyToMessageId,
           replyInThread,
           title: `${params.bot.name} \xB7 \u601D\u8003\u4E0E\u6267\u884C\u4E2D\u2026`,
-          initialBody: "\u6B63\u5728\u8FDE\u63A5 Orca \u4F1A\u8BDD\u2026",
+          initialBody: "\u6B63\u5728\u8FDE\u63A5\u2026",
           footer: `${adapter.displayName} \xB7 ${params.bot.safetyMode}`,
           voiceTranscript: params.voiceTranscript,
           mergedCount: params.mergedCount,

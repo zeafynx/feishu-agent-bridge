@@ -1736,7 +1736,7 @@ export class MessagePipeline {
           replyToMessageId: params.replyToMessageId,
           replyInThread,
           title: `${params.bot.name} · 思考与执行中…`,
-          initialBody: '正在连接 Orca 会话…',
+          initialBody: '正在连接…',
           footer: `${adapter.displayName} · ${params.bot.safetyMode}`,
           voiceTranscript: params.voiceTranscript,
           mergedCount: params.mergedCount,

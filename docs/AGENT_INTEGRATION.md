@@ -7,6 +7,8 @@
 
 Feishu Agent Bridge uses the public `orca` CLI and Plugin Host API (`orca.host.call`) for agent discovery, session creation, multi-turn messaging, and transcript reading. For paired environments, the CLI handles authentication and routing when given `--environment`.
 
+Restoring a closed Chat tab on this branch uses **private Orca interfaces**. The worker loads the matching CLI runtime from `app.asar.unpacked` and uses its local client or saved paired connection. This depends on Orca's package layout and protocol and is incompatible with [community directory requirements](https://github.com/evanbiz08/feishu-agent-bridge/issues/21).
+
 Why this matters:
 1. **Live Visibility in Orca UI**: Every Feishu conversation opens and updates a real **`飞书 · <Bot Name>`** Chat / Agent session right inside the target Orca workspace so you can watch tool calls, file reads, and diffs live in Orca.
 2. **Single Source of Truth for Models & Accounts**: Directly inherits the model, reasoning effort, account, and MCP servers configured inside Orca (`Settings → Agents`), without reading private `~/.claude` / `~/.codex` / `~/.pi` files.
@@ -22,7 +24,8 @@ Why this matters:
 | Status bar keep-alive & alerts | `orca.host.call('statusBar.update')` & `orca.host.call('notifications.show')` | Keeps the worker alive while enabled and sends desktop notifications on errors. |
 | List available Orca agents | `orca agent installed --environment local --json` | Returns exact agents enabled in Orca (`claude`, `claude-agent-teams`, `codex`, `pi`, `antigravity`, etc.) and the user's default agent. |
 | Start first turn in workspace | `orca agent launch --environment local --agent <id> --worktree <selector> --prompt <text> --json` + `orca chat rename` | `<selector>` comes from the bound workspace's `address.worktree` (or `id:<worktreeId>` / `folder:<id>`), never from the active directory. Opens a Chat/Terminal titled `飞书 · <Bot Name>`. |
-| Deliver follow-up turns | Chat: `orca agent send` + `orca agent wait`; terminal: `orca terminal create` → `orca orchestration send --to orca_session_id:<id>` | Chat follow-ups go into the bound Orca Chat with a receipt and turn outcome. If its tab is closed, reopen it in Orca and resend the Feishu message. A deleted chat (`agent_unknown`) is replaced and rebound only after a new launch succeeds. Terminal follow-ups keep the short-lived relay terminal. |
+| Restore a closed Chat tab | `orchestration.partyLocation` → `session.tabs.list` → `agentSession.reveal` | Resolve the current session after `/clear`, verify its workspace, and reopen only a missing tab. Paired hosts use caller-scoped navigation. |
+| Deliver follow-up turns | `orca agent send` + `orca agent wait` for Chat, `orca orchestration send` for terminals | Chat delivery uses the original binding and a per-turn receipt. Terminal follow-ups keep the short-lived relay terminal. |
 | Stream & read assistant replies | `orca agent show` + `orca agent read orca_session_id:<id> --environment local --json` | Polls structured conversation entries (`user` / `assistant` / `error`) and streams updates back to Feishu cards. The `[FEISHU_RUN_ID:...]` marker associates results, restart recovery, and terminal stop attempts with the originating turn. |
 
 ---
@@ -85,7 +88,7 @@ Context is layered instead of repeated:
 - **Offline filter**: messages created before the bot connection started are ignored by default (`ignoreOfflineMessages: false` opts out).
 - **Recall**: the worker subscribes to `im.message.recalled_v1`. A recalled trigger cancels its own Feishu task, skips the final reply, and preserves session history.
 - **`/stop`**: cancels the current Feishu task. If the corresponding local or paired Orca Chat turn is still running, stop it manually in Orca. For terminals, the bridge checks the turn marker and terminal state before attempting to send Escape through `orca terminal send`.
-- **Follow-up delivery**: chat follow-ups use `orca agent send` and run one background `orca agent wait` for the receipt's turn outcome while polling the transcript for live chunks. If `orca agent show` and `orca agent read` identify a bound chat with a closed tab, the bridge keeps the binding and asks the user to reopen the original chat in Orca before resending. `agent_unknown` before delivery triggers a fresh launch and binding replacement; busy chats and lookup failures keep the old binding.
+- **Follow-up delivery** uses one background `orca agent wait` while polling the transcript for live chunks. When `agent show` reports no places and `agent read` confirms the same idle Chat, the bridge checks the tab before sending. If it cannot verify the workspace or restore a readable tab, it keeps the binding and asks the user to reopen the Chat manually and resend. Only `agent_unknown` before delivery triggers a replacement. The binding changes after a successful launch.
 - **Open-run journal**: each started task writes a record to `~/.feishu-agent-bridge/open-runs.json` (0600), updated with its Orca binding, card and progress refs, and deleted when answered/cancelled. On worker start, records younger than 24 hours are resumed: the bridge waits for the bot client, polls the journal-marked Orca turn, updates the original card or sends a final Markdown/text reply, and otherwise tells the user to resend.
 - **Native progress**: for Markdown/text replies with `cotProgressEnabled`, the bridge creates a Feishu CoT progress component via `/open-apis/im/v1/message_cot` and reports start, tool calls and completion; failures degrade silently to normal replies.
 
